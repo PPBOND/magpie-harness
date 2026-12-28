@@ -206,7 +206,13 @@ async fn compact(
         vec![json!({"role":"user","content":prompt})],
         true,
     );
-    let result = wire::stream(client, serde_json::to_vec(&body)?.into(), |_| Ok(())).await?;
+    let result = wire::stream(
+        client,
+        app.gw.path,
+        serde_json::to_vec(&body)?.into(),
+        |_| Ok(()),
+    )
+    .await?;
     let summary = plain(&result.blocks);
     ensure!(
         result.reason == "end_turn"
@@ -296,7 +302,11 @@ async fn work(
     let hint = {
         let db = app.store.lock().unwrap();
         db.append_history(&s.id, cut, &mut buf)?;
-        if cold { db.hint(&s.id)? } else { None }
+        if cold && app.gw.path == "/v1/messages" {
+            db.hint(&s.id)?
+        } else {
+            None
+        }
     };
     if let Some(hint) = hint {
         crate::delta::recover(&app.cache, &scope, &buf, hint);
@@ -305,7 +315,8 @@ async fn work(
     for _ in 0..24 {
         buf.extend_from_slice(b"]}");
         let frozen = bytes::Bytes::from(buf);
-        let reply = wire::stream(&client, frozen.clone(), |txt| text(&s.id, txt)).await?;
+        let reply =
+            wire::stream(&client, app.gw.path, frozen.clone(), |txt| text(&s.id, txt)).await?;
         if reply.tokens > 0 {
             update(
                 &s.id,

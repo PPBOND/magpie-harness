@@ -13,19 +13,37 @@ use uuid::Uuid;
 
 pub struct Gateway {
     pub endpoint: String,
+    pub path: &'static str,
     pub key: String,
     http: reqwest::Client,
 }
 impl Gateway {
     pub fn new(endpoint: String, key: String) -> Result<Self> {
         let u = url::Url::parse(&endpoint)?;
+        let path = match std::env::var("MAGPIE_PROTOCOL")
+            .as_deref()
+            .unwrap_or("auto")
+        {
+            "auto" => match u.path().trim_end_matches('/') {
+                "/v1/chat/completions" => "/v1/chat/completions",
+                "/v1/responses" => "/v1/responses",
+                _ => "/v1/messages",
+            },
+            "anthropic-messages" => "/v1/messages",
+            "openai-completions" => "/v1/chat/completions",
+            "openai-responses" => "/v1/responses",
+            _ => anyhow::bail!("Invalid MAGPIE_PROTOCOL"),
+        };
         ensure!(
             u.username().is_empty()
                 && u.password().is_none()
                 && u.query().is_none()
                 && u.fragment().is_none()
-                && u.path() == "/",
-            "Use the gateway origin without /v1, credentials or query"
+                && matches!(
+                    u.path().trim_end_matches('/'),
+                    "" | "/v1" | "/v1/messages" | "/v1/chat/completions" | "/v1/responses"
+                ),
+            "Expected a gateway origin or a supported API endpoint without credentials or query"
         );
         ensure!(
             u.scheme() == "https"
@@ -40,6 +58,7 @@ impl Gateway {
             .build()?;
         Ok(Self {
             endpoint: u.origin().ascii_serialization(),
+            path,
             key,
             http,
         })
@@ -52,12 +71,7 @@ impl Gateway {
         let scope = Uuid::parse_str(id)?.simple().to_string();
         let http = self.http.clone();
         let transport = client_fn(move |req, options| async move {
-            let Some(raw) = req
-                .body()
-                .as_bytes()
-                .filter(|b| b.len() >= 16384 && req.uri().path() == "/v1/messages")
-                .cloned()
-            else {
+            let Some(raw) = req.body().as_bytes().filter(|b| b.len() >= 16384).cloned() else {
                 return HttpClient::send(&http, req, options).await;
             };
             let (parts, _) = req.into_parts();
@@ -129,12 +143,19 @@ pub struct Reply {
 }
 pub async fn stream(
     client: &Client,
+    path: &str,
     body: bytes::Bytes,
     mut delta: impl FnMut(&str) -> Result<()>,
 ) -> Result<Reply> {
-    let mut events: EventStream<V> = client
-        .post("/v1/messages")
+    let body = if path == "/v1/messages" {
+        body
+    } else {
+        crate::openai::encode(path, &body)?
+    };
+    let response: anthropic::ApiResponse<EventStream<V>> = client
+        .post(path)
         .body("application/json", body)
+        .raw()
         .await
         .map_err(|e| {
             let status = e
@@ -143,6 +164,13 @@ pub async fn stream(
                 .unwrap_or_else(|| "transport or TLS failure".into());
             anyhow::anyhow!("Magpie {status}. No automatic resend.")
         })?;
+    if path != "/v1/messages" {
+        return crate::openai::receive(path, response.into_events(), delta).await;
+    }
+    let mut events = response
+        .parse()
+        .await
+        .map_err(|_| anyhow::anyhow!("Invalid Messages event stream"))?;
     let mut blocks = Vec::new();
     let mut open = None;
     let mut args = String::new();

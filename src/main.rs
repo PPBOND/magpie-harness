@@ -1,4 +1,5 @@
 mod delta;
+mod openai;
 mod store;
 mod tools;
 mod turn;
@@ -261,7 +262,7 @@ async fn serve() -> Result<()> {
     ensure!(root.is_absolute(), "ARCO_MAGPIE_HOME must be absolute");
     let url =
         env::var("MAGPIE_BASE_URL").context("Set MAGPIE_BASE_URL to your HTTPS gateway origin")?;
-    let key = if let Some(path) = env::var_os("MAGPIE_KEY_FILE") {
+    let key = if let Some(path) = env::var_os("MAGPIE_KEY_FILE").filter(|p| !p.is_empty()) {
         let file = PathBuf::from(path);
         ensure!(file.is_absolute(), "Use an absolute key file path");
         std::fs::read_to_string(file).context("Cannot read gateway key file")?

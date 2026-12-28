@@ -6,6 +6,8 @@ Use Python 3.12 for the optional integration test. `python check.py` starts an i
 
 ## Why these choices
 
+Run `python check_protocols.py` for local Chat Completions and Responses round trips with synthetic SSE, tool calls, endpoint selection and truncated responses. All protocols share the SDK transport and compression cache. Only Messages restores a dictionary from a saved transcript across processes. Chat Completions uses token usage when the gateway reports it by the finish event.
+
 Run `python check.py --permissions` to exercise the ACP mode selector, approvals, workspace boundary, cross-directory file tools, restart and downgrade against a temporary local workspace.
 
 - [Pi sessions](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/sessions.md) and [Pi compaction](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/compaction.md) informed the retained recent turns and checkpoint boundary. Unlike editing a transcript, a checkpoint changes only the request projection. A failed or truncated checkpoint never replaces the old one.

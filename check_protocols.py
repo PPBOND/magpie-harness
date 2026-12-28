@@ -1,0 +1,68 @@
+"""Run synthetic stream and tool round trips with an isolated ACP harness."""
+from check import Harness, ThreadingHTTPServer, BaseHTTPRequestHandler, Path
+import gzip, json, os, tempfile, threading
+
+class Server(BaseHTTPRequestHandler):
+    def log_message(self,*args): pass
+    def do_POST(self):
+        assert self.path == self.server.endpoint
+        assert self.headers.get("authorization") == "Bearer fake-key"
+        raw=self.rfile.read(int(self.headers["Content-Length"]))
+        if self.headers.get("Content-Encoding")=="gzip": raw=gzip.decompress(raw)
+        body=json.loads(raw)
+        self.send_response(200)
+        self.send_header("Content-Type","text/event-stream")
+        self.end_headers()
+        def send(event):
+            self.wfile.write(("data: "+json.dumps(event)+"\n\n").encode())
+        self.server.calls+=1
+        first=self.server.calls==1
+        if self.server.calls==3:
+            return
+        if self.path.endswith("responses"):
+            assert body['store'] is False and body['tools'][0]['name']=='list_files'
+            if first:
+                output=[dict(type='function_call',name='list_files',call_id='tool-1',arguments='{"path":"."}')]
+            else:
+                assert body['input'][-1]['type']=='function_call_output' and body['input'][-1]['call_id']=='tool-1'
+                send(dict(type="response.output_text.delta",delta="pong"))
+                output=[dict(type="message",content=[dict(type="output_text",text="pong")])]
+            send(dict(type='response.completed',response=dict(status='completed',output=output,usage=dict(total_tokens=18))))
+        else:
+            assert body['tools'][0]['function']['name']=='list_files'
+            def chat(delta,stop=None):
+                send(dict(choices=[dict(index=0,delta=delta,finish_reason=stop)]))
+            if first:
+                chat(dict(tool_calls=[dict(index=0,id='tool-1',function=dict(name='list_files',arguments='{"path":'))]))
+                chat(dict(tool_calls=[dict(index=0,function=dict(arguments='"."}'))]),"tool_calls")
+            else:
+                assert body['messages'][-1]['role']=='tool' and body['messages'][-1]['tool_call_id']=='tool-1'
+                chat(dict(content='pong'))
+                chat({},'stop')
+            self.wfile.write(b'data: [DONE]\n\n')
+
+def test(endpoint,protocol):
+    with tempfile.TemporaryDirectory() as d, ThreadingHTTPServer(('127.0.0.1',0),Server) as server:
+        server.calls=0
+        server.endpoint=endpoint
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        env={k:v for k,v in os.environ.items() if not k.startswith(('ANTHROPIC_','MAGPIE_','ARCO_'))}
+        base='http://127.0.0.1:'+str(server.server_port)
+        env.update(MAGPIE_BASE_URL=base+(endpoint if protocol=='auto' else ''), MAGPIE_PROTOCOL=protocol,
+                   MAGPIE_API_KEY='fake-key',ARCO_MAGPIE_HOME=d+'/state')
+        c=Harness(Path(d),env)
+        try:
+            sid=c.call("session/new",dict(cwd=d))['sessionId']
+            c.prompt(sid,"list")
+            assert c.text()=='pong' and server.calls==2 and not c.asks
+            c.prompt(sid,"truncated",fail=True)
+            assert server.calls==3
+        finally:
+            c.close()
+            server.shutdown()
+        print("PASS",protocol,endpoint,"tool loop, streaming, no resend on truncation")
+
+if __name__=="__main__":
+    for endpoint,proto in [('/v1/responses','openai-responses'),('/v1/chat/completions','openai-completions')]:
+        for mode in [proto,"auto"]:
+            test(endpoint,mode)

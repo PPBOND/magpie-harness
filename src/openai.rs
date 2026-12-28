@@ -1,0 +1,224 @@
+//! Convert at the wire boundary. The ACP transcript remains protocol independent.
+use crate::wire::Reply;
+use anthropic::streaming::ServerSentEvents;
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value as V, json};
+use std::collections::BTreeMap;
+
+pub fn encode(path: &str, raw: &[u8]) -> Result<bytes::Bytes> {
+    let responses = path == "/v1/responses";
+    let mut src: V = serde_json::from_slice(raw)?;
+    let mut req = json!({"model":src["model"].take(),"stream":true});
+    let mut messages = Vec::new();
+    if responses {
+        req["store"] = json!(false);
+    }
+    if let Some(system) = src["system"].as_str() {
+        if responses {
+            req["instructions"] = json!(system);
+        } else {
+            messages.push(json!({"role":"system","content":system}));
+        }
+    }
+    req[if responses {
+        "max_output_tokens"
+    } else {
+        "max_completion_tokens"
+    }] = src["max_tokens"].take();
+    if let Some(level) = src["output_config"]["effort"].as_str() {
+        if responses {
+            req["reasoning"] = json!({"effort":level});
+        } else {
+            req["reasoning_effort"] = json!(level);
+        }
+    }
+    if let Some(tools) = src["tools"].as_array_mut() {
+        let tools:Vec<_>=tools.iter_mut().map(|t|{
+            let f=json!({"name":t["name"].take(),"description":t["description"].take(),"parameters":t["input_schema"].take()});
+            if responses {let mut tool=f;tool["type"]=json!("function");tool["strict"]=json!(false);tool}
+            else {json!({"type":"function","function":f})}
+        }).collect();
+        req["tools"] = V::Array(tools);
+    }
+    for msg in src["messages"].as_array_mut().context("Missing messages")? {
+        let role = msg["role"].take();
+        if msg["content"].is_string() {
+            messages.push(json!({"role":role,"content":msg["content"].take()}));
+            continue;
+        }
+        let mut content = vec![];
+        let mut calls = vec![];
+        for b in msg["content"].as_array_mut().context("Missing content")? {
+            match b["type"].as_str().unwrap_or("") {
+                "text" => content.push(json!({"type":if !responses {"text"} else if role=="assistant" {"output_text"} else {"input_text"},"text":b["text"].take()})),
+                "image" => {
+                    let src=&b["source"];
+                    let url=format!("data:{};base64,{}",src["media_type"].as_str().context("Image type")?,src["data"].as_str().context("Image data")?);
+                    content.push(if responses {json!({"type":"input_image","image_url":url})} else {json!({"type":"image_url","image_url":{"url":url}})});
+                }
+                "tool_use" => {
+                    let args=serde_json::to_string(&b["input"])?;
+                    calls.push(if responses {json!({"type":"function_call","call_id":b["id"],"name":b["name"],"arguments":args})}
+                        else {json!({"type":"function","id":b["id"],"function":{"name":b["name"],"arguments":args}})});
+                }
+                "tool_result" => messages.push(if responses {json!({"type":"function_call_output","call_id":b["tool_use_id"],"output":b["content"].take()})}
+                    else {json!({"role":"tool","tool_call_id":b["tool_use_id"],"content":b["content"].take()})}),
+                "thinking"|"redacted_thinking"=>(),
+                _=>bail!("Unsupported content for OpenAI protocol"),
+            }
+        }
+        if responses {
+            if !content.is_empty() {
+                if role == "assistant" {
+                    let text = content
+                        .iter()
+                        .filter_map(|b| b["text"].as_str())
+                        .collect::<String>();
+                    messages.push(json!({"role":role,"content":text}));
+                } else {
+                    messages.push(json!({"role":role,"content":content}));
+                }
+            }
+            messages.extend(calls);
+        } else if !content.is_empty() || !calls.is_empty() {
+            let mut message = json!({"role":role});
+            if !content.is_empty() {
+                message["content"] = V::Array(content);
+            }
+            if !calls.is_empty() {
+                message["tool_calls"] = V::Array(calls);
+            }
+            messages.push(message);
+        }
+    }
+    req[if responses { "input" } else { "messages" }] = V::Array(messages);
+    Ok(serde_json::to_vec(&req)?.into())
+}
+
+#[derive(Default)]
+struct Call {
+    id: String,
+    name: String,
+    args: String,
+}
+
+pub async fn receive(
+    path: &str,
+    mut events: ServerSentEvents,
+    mut delta: impl FnMut(&str) -> Result<()>,
+) -> Result<Reply> {
+    let responses = path == "/v1/responses";
+    let mut text = String::new();
+    let mut calls = BTreeMap::<u64, Call>::new();
+    let mut tokens = 0;
+    while let Some(event) = events
+        .try_next()
+        .await
+        .map_err(|_| anyhow::anyhow!("Incomplete OpenAI stream"))?
+    {
+        let data = event.data().trim();
+        if data.is_empty() {
+            continue;
+        }
+        if data == "[DONE]" {
+            break;
+        }
+        let e: V = serde_json::from_str(data).context("Invalid OpenAI event")?;
+        ensure!(
+            e.get("error").is_none_or(V::is_null),
+            "Gateway rejected the request"
+        );
+        if responses {
+            match e["type"].as_str().unwrap_or("") {
+                "response.output_text.delta" | "response.refusal.delta" => {
+                    let part = e["delta"].as_str().context("Invalid text delta")?;
+                    delta(part)?;
+                    text.push_str(part);
+                    continue;
+                }
+                "response.completed" => {
+                    let res = &e["response"];
+                    ensure!(res["status"] == "completed", "Incomplete response");
+                    tokens = res["usage"]["total_tokens"].as_u64().unwrap_or(0);
+                    for (i, item) in res["output"]
+                        .as_array()
+                        .context("Missing response output")?
+                        .iter()
+                        .enumerate()
+                    {
+                        if item["type"] == "function_call" {
+                            calls.insert(
+                                i as u64,
+                                Call {
+                                    id: item["call_id"].as_str().unwrap_or("").into(),
+                                    name: item["name"].as_str().unwrap_or("").into(),
+                                    args: item["arguments"].as_str().unwrap_or("").into(),
+                                },
+                            );
+                        } else if item["type"] == "message" && text.is_empty() {
+                            for part in item["content"].as_array().into_iter().flatten() {
+                                if let Some(s) = part["text"].as_str() {
+                                    delta(s)?;
+                                    text.push_str(s);
+                                }
+                            }
+                        }
+                    }
+                }
+                "error" | "response.failed" | "response.incomplete" => {
+                    bail!("Gateway did not complete the response")
+                }
+                _ => continue,
+            }
+        } else {
+            let choice = &e["choices"][0];
+            let d = &choice["delta"];
+            if let Some(part) = d["content"].as_str() {
+                delta(part)?;
+                text.push_str(part);
+            }
+            for c in d["tool_calls"].as_array().into_iter().flatten() {
+                let f = calls
+                    .entry(c["index"].as_u64().context("Missing tool index")?)
+                    .or_default();
+                f.id.push_str(c["id"].as_str().unwrap_or(""));
+                f.name
+                    .push_str(c["function"]["name"].as_str().unwrap_or(""));
+                f.args
+                    .push_str(c["function"]["arguments"].as_str().unwrap_or(""));
+            }
+            if let Some(n) = e["usage"]["total_tokens"].as_u64() {
+                tokens = n;
+            }
+            match choice["finish_reason"].as_str() {
+                None => continue,
+                Some("stop") if calls.is_empty() => (),
+                Some("tool_calls") if !calls.is_empty() => (),
+                _ => bail!("Incomplete or unsupported chat completion"),
+            }
+        }
+        let mut blocks = vec![];
+        if !text.is_empty() {
+            blocks.push(json!({"type":"text","text":text}));
+        }
+        let reason = if calls.is_empty() {
+            "end_turn"
+        } else {
+            "tool_use"
+        };
+        for c in calls.into_values() {
+            let input: V = serde_json::from_str(&c.args)?;
+            ensure!(
+                !c.id.is_empty() && !c.name.is_empty() && input.is_object(),
+                "Invalid tool call"
+            );
+            blocks.push(json!({"type":"tool_use","id":c.id,"name":c.name,"input":input}));
+        }
+        return Ok(Reply {
+            blocks,
+            reason: reason.into(),
+            tokens,
+        });
+    }
+    bail!("Gateway stream ended without completion")
+}

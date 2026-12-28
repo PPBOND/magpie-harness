@@ -1,13 +1,13 @@
 # Arco Magpie Harness
 
-可选的 Windows x64 插件，通过 ACP v1 标准输入输出连接 Arco，使用 Anthropic Rust SDK 向 Magpie 的 /v1/messages 发送请求。运行时不需要 Pi、Node、Python 或独立数据库服务。
+可选的 Windows x64 插件，通过 ACP v1 标准输入输出连接 Arco，支持 Magpie 的 Anthropic Messages、OpenAI Responses 和 Chat Completions 接口。运行时不需要 Pi、Node、Python 或独立数据库服务。
 
 ## 在本机使用
 
 1. 如果 Arco 的「设置 → Harness」已有 Magpie，点安装图标即可。旧版可从 [Releases](https://github.com/PPBOND/magpie-harness/releases) 下载 Windows ZIP，解压后用 PowerShell 7 运行 `./setup.ps1 Install`。
 2. 仅在没有内置入口时添加自定义 Harness。名称填 Magpie，ID 填 magpie，命令填安装脚本显示的绝对路径，参数填 `acp`。
-3. 在 Harness 的环境变量中填 `MAGPIE_KEY_FILE=C:\私有目录\magpie.key`，改成你自己的绝对路径。文件应在项目目录以外，内容为单行的 **网关 API Key**，权限仅给本人。不要使用 Web 管理密钥，也不要把密钥填到命令行或聊天里。进程也支持从外部继承 MAGPIE_API_KEY。优先使用文件。
-4. 同时设置 `MAGPIE_BASE_URL=https://gateway.example.com`，换成自己的网关地址，省略 /v1。若客户端没有环境变量编辑入口，在启动 Arco 前设置这两个用户环境变量。默认模型为 `claude/claude-opus-5-6`，推理级别 high。新建会话后可选 max。插件只对 Opus 5.6 输出推理档位选项。
+3. 支持网关表单的 Arco 可在「设置 → 智能体 → Magpie」填写地址和网关 API 密钥，选择协议并保存。切换到另一台网关请重新输入密钥，并使用独立的数据目录。请勿使用 Web 管理密钥。旧客户端可通过环境变量设置 `MAGPIE_BASE_URL` 和 `MAGPIE_KEY_FILE`，后者指向项目外、仅本人可读的单行密钥文件，也可从外部继承 `MAGPIE_API_KEY`。
+4. 自动模式按地址的路径识别协议。仅提供根地址或 /v1 时默认使用 Messages。请求失败不会换协议重发。默认模型为 `claude/claude-opus-5-6`，如网关需要其他模型名称，请设置 MAGPIE_MODELS。插件只对 Opus 5.6 提供推理档位。
 5. 在新会话输入 `/help` 做本地检查，发一条简短消息确认模型可用。支持列目录、读 UTF-8 文件、新建文件和精确替换一处文本。
 
 ## 文件权限
@@ -35,7 +35,8 @@ Full Access 允许工具读取其他项目并将内容发送给网关，也允�
 
 | 环境变量 | 用途 |
 | --- | --- |
-| MAGPIE_BASE_URL | 必填，使用不带路径的 HTTPS 网关地址。仅本机回环允许 HTTP |
+| MAGPIE_BASE_URL | 必填，使用 HTTPS 网关地址，可附 /v1、/v1/messages、/v1/responses 或 /v1/chat/completions。仅本机回环允许 HTTP |
+| MAGPIE_PROTOCOL | auto、anthropic-messages、openai-responses 或 openai-completions |
 | MAGPIE_MODELS | 用户允许的模型 ID，逗号分隔，第一项为默认 |
 | MAGPIE_EFFORT | low、medium、high、xhigh、max，默认 high |
 | MAGPIE_CONTEXT_WINDOW | 模型上下文窗口，默认 1000000。选其他模型时按实际容量设置 |
