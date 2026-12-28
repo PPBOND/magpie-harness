@@ -53,17 +53,23 @@ fn reply(id: V, answer: Result<V>) -> Result<()> {
         }
     }
 }
-fn options(app: &App, model: &str, effort: &str) -> V {
+fn options(app: &App, model: &str, effort: &str, mode: &str) -> V {
     let mut v = vec![
         json!({"id":"model","name":"Model","category":"model","type":"select","currentValue":model,"options":app.models.iter().map(|x|json!({"value":x,"name":x})).collect::<Vec<_>>()}),
     ];
     if model.contains("opus-5-6") {
         v.push(json!({"id":"effort","name":"Reasoning","category":"thought_level","type":"select","currentValue":effort,"options":EFFORTS.map(|v|json!({"value":v,"name":v}))}))
     }
+    v.push(json!({"id":"mode","name":"Permissions","category":"mode","type":"select","currentValue":mode,
+        "options":[
+            {"value":"read-only","name":"Read Only","description":"Read workspace files. No file edits."},
+            {"value":"auto","name":"Auto","description":"Read workspace files and ask before each edit."},
+            {"value":"full-access","name":"Full Access","description":"Read and edit local files outside the workspace without asking, as the current OS user."}
+        ]}));
     json!({"configOptions":v})
 }
 fn session_info(app: &App, s: &Session) -> V {
-    let mut v = options(app, &s.model, &s.effort);
+    let mut v = options(app, &s.model, &s.effort, &s.mode);
     v["sessionId"] = json!(s.id);
     v["availableCommands"] = json!([
  {"name":"remember","description":"Save one project note","input":{"hint":"note"}},
@@ -86,7 +92,7 @@ fn command(
         "initialize" => Ok(
             json!({"protocolVersion":1,"agentInfo":{"name":"arco-magpie","title":"Magpie","version":VERSION},"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true},"sessionCapabilities":{"list":{},"resume":{},"options":{},"close":{},"delete":{}}},"authMethods":[]}),
         ),
-        "session/options" => Ok(options(app, &app.models[0], &app.effort)),
+        "session/options" => Ok(options(app, &app.models[0], &app.effort, "auto")),
         "session/list" => {
             let offset = p["cursor"].as_str().unwrap_or("0").parse::<i64>()?;
             ensure!((0..i64::MAX - 51).contains(&offset), "Invalid cursor");
@@ -138,6 +144,10 @@ fn command(
             };
             let val = v.as_str().context("Value must be text")?;
             match k {
+                "mode" if matches!(val, "read-only" | "auto" | "full-access") => db.db.execute(
+                    "INSERT INTO permissions(sid,mode) VALUES(?1,?2) ON CONFLICT(sid) DO UPDATE SET mode=excluded.mode",
+                    [id, val],
+                )?,
                 "model" if app.models.iter().any(|m| m == val) => db
                     .db
                     .execute("UPDATE sessions SET model=?1 WHERE id=?2", [val, id])?,
@@ -147,7 +157,7 @@ fn command(
                 _ => bail!("Invalid option"),
             };
             let s = db.get(id)?;
-            Ok(options(app, &s.model, &s.effort))
+            Ok(options(app, &s.model, &s.effort, &s.mode))
         }
         _ => bail!("Unsupported method"),
     }

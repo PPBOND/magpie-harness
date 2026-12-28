@@ -6,6 +6,8 @@ Use Python 3.12 for the optional integration test. `python check.py` starts an i
 
 ## Why these choices
 
+Run `python check.py --permissions` to exercise the ACP mode selector, approvals, workspace boundary, cross-directory file tools, restart and downgrade against a temporary local workspace.
+
 - [Pi sessions](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/sessions.md) and [Pi compaction](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/compaction.md) informed the retained recent turns and checkpoint boundary. Unlike editing a transcript, a checkpoint changes only the request projection. A failed or truncated checkpoint never replaces the old one.
 - [Kettu's thread storage](https://github.com/KettuAI/Kettu/blob/v0.1.107/src/agent-host/threads/db.ts) uses indexed SQLite with WAL. We store one file per profile, keep the original successful turns and use a transactional FTS5 projection of visible text only. Trigram indexing improves Chinese substring search. Per-session OS locks exclude concurrent writers, including other plugin processes. A process crash leaves a pending turn that becomes interrupted on reopen. Tool status recorded before a write can remain uncertain after a crash. Never repeat a tool automatically.
 - [Gauss](https://github.com/michael-berardi/gauss/blob/main/docs/guide.md) keeps requests small. Only three local tools are advertised, and no background model is used. There is no automatic deletion of user history.

@@ -41,7 +41,13 @@ class Mock(BaseHTTPRequestHandler):
             return
         if q=="delay":time.sleep(5);return
         if q=="partial":return
-        if q in ["create","deny","escape","edit","bad","pending"]:
+        if q.startswith("tool:"):
+            name,path=q[5:].split(":",1)
+            e('content_block_start',index=0,content_block={"type":"tool_use","id":"tool_1","name":name,"input":{}})
+            args=json.dumps(dict(path=path,old_text="",new_text="sample"))
+            e('content_block_delta',index=0,delta={"type":"input_json_delta","partial_json":args})
+            reason="tool_use"
+        elif q in ["create","deny","escape","edit","bad","pending"]:
             path="../outside.txt" if q=="escape" else q+".txt" if q!="edit" else "create.txt"
             e('content_block_start',index=0,content_block={"type":"tool_use","id":"tool_1","name":"edit_file","input":{}})
             args=json.dumps(dict(path=path,old_text="abc" if q=="edit" else "",new_text="done" if q=="edit" else "abc"))
@@ -64,7 +70,7 @@ class Harness:
             for line in self.p.stdout:self.out.put(json.loads(line))
             self.out.put(None)
         threading.Thread(target=listen,daemon=True).start()
-        self.i=0;self.events=[]
+        self.i=0;self.events=[];self.asks=0
         r=self.call("initialize",dict(protocolVersion=1,clientCapabilities={}))
         assert r["agentCapabilities"]["loadSession"]
     def send(self,obj):
@@ -77,6 +83,7 @@ class Harness:
             r=self.out.get(timeout=timeout)
             if r is None:raise RuntimeError("unexpected exit "+str(self.p.poll()))
             if r.get("method")=="session/request_permission":
+                self.asks+=1
                 self.send(dict(id=r["id"],result={"outcome":{"outcome":"selected","optionId":"allow" if allow else "deny"}}))
             elif r.get("method")=="session/update":self.events.append(r['params']['update'])
             else:
@@ -93,6 +100,50 @@ class Harness:
     def close(self):
         self.p.stdin.close();self.p.wait(timeout=6)
         assert self.p.returncode==0
+
+def permissions(root,env):
+    workspace=root/'project';workspace.mkdir()
+    (workspace/'source.txt').write_text('hello')
+    c=Harness(root,env)
+    new=lambda:c.call("session/new",dict(cwd=str(workspace)))
+    mode=lambda result:next(o for o in result["configOptions"] if o["category"]=="mode")["currentValue"]
+    assert mode(c.call('session/options',{}))=='auto'
+    s=new();assert mode(s)=='auto'
+    sid=s["sessionId"]
+    def choose(v):
+        return c.call("session/set_config_option",dict(sessionId=sid,configId="mode",value=v))
+    def tool(name,path,ok,asks=0,allow=False):
+        before=c.asks
+        c.prompt(sid,f'tool:{name}:{path}',allow=allow)
+        result=requests[-1]["messages"][-1]["content"][0]
+        assert result["is_error"] != ok and c.asks-before==asks,(name,path,result,c.asks-before)
+    tool("read_file","source.txt",True)
+    tool("edit_file","denied.txt",False,1)
+    tool("edit_file","ok.txt",True,1,True)
+    tool("read_file","../ok.txt",False)
+    assert mode(choose("read-only"))=="read-only"
+    tool("list_files",".",True)
+    tool("edit_file","no.txt",False,allow=True)
+    assert not (workspace/'no.txt').exists() and not (workspace/'denied.txt').exists()
+    assert all(t["name"]!="edit_file" for t in requests[-1]["tools"])
+    assert mode(choose("full-access"))=="full-access"
+    outside=root/'outside.txt'
+    tool("edit_file",outside,True)
+    assert outside.read_text()=="sample"
+    tool("read_file","../outside.txt",True)
+    tool("list_files",root,True)
+    tool("read_file",root/'history'/'history.sqlite3',False)
+    assert mode(new())=="auto"
+    c.close()
+    c=Harness(root,env)
+    resume=lambda:c.call('session/resume',dict(sessionId=sid,cwd=str(workspace)))
+    assert mode(resume())=='full-access'
+    c.call('session/set_config_option',dict(sessionId=sid,configId='mode',value='bad'),fail=True)
+    assert mode(resume())=='full-access'
+    assert mode(choose("auto"))=="auto"
+    tool("read_file",outside,False)
+    c.close()
+    print("PASS permissions, scoped defaults, approval, absolute and relative local paths, restart, downgrade")
 
 def test(root,env):
     a=root/'a';b=root/'b';a.mkdir();b.mkdir()
@@ -201,5 +252,8 @@ if __name__=="__main__":
             server=ThreadingHTTPServer(('127.0.0.1',0),Mock)
             threading.Thread(target=server.serve_forever,daemon=True).start()
             env.update(MAGPIE_BASE_URL='http://127.0.0.1:'+str(server.server_port),MAGPIE_API_KEY='fake-key')
-            test(root,env)
+            if '--permissions' in sys.argv:
+                permissions(root,env)
+            else:
+                test(root,env)
             server.shutdown()

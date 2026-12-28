@@ -9,16 +9,63 @@ use std::{
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-pub fn definitions() -> V {
-    json!([
+pub fn definitions(mode: &str) -> V {
+    let mut tools = json!([
     {"name":"list_files","description":"List a project directory. Use . for its root.","input_schema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}},
     {"name":"read_file","description":"Read a UTF-8 project file (up to 1 MiB). Optional start is a 1-based line.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"start":{"type":"integer","minimum":1}},"required":["path"]}},
     {"name":"edit_file","description":"Replace one unique exact occurrence of old_text with new_text. Empty old_text creates a new file only.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["path","old_text","new_text"]}}
-    ])
+    ]);
+    if mode == "read-only" {
+        tools.as_array_mut().unwrap().pop();
+    } else if mode == "full-access" {
+        for tool in tools.as_array_mut().unwrap() {
+            tool["input_schema"]["properties"]["path"]["description"] = json!(
+                "Local absolute path or path relative to the workspace, including other directories."
+            );
+        }
+    }
+    tools
 }
-fn path(root: &str, rel: &str) -> Result<PathBuf> {
+fn path(s: &Session, rel: &str) -> Result<PathBuf> {
     use std::path::Component;
-    let base = Path::new(root).canonicalize()?;
+    let root = Path::new(&s.cwd);
+    let mut absolute;
+    let (base, rel) = if s.mode == "full-access" {
+        // Normalize parent steps before applying the same component and privacy checks.
+        ensure!(!rel.is_empty(), "Missing path");
+        absolute = root.join(rel);
+        #[cfg(windows)]
+        ensure!(
+            matches!(absolute.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(),std::path::Prefix::Disk(_))),
+            "Use a local drive path"
+        );
+        let drive = absolute
+            .ancestors()
+            .last()
+            .context("Missing root")?
+            .to_owned();
+        ensure!(drive.is_absolute(), "Expected absolute path");
+        let mut clean = drive.clone();
+        for part in absolute.strip_prefix(&drive)?.components() {
+            match part {
+                Component::Normal(name) => clean.push(name),
+                Component::ParentDir => ensure!(clean.pop(), "Above filesystem root"),
+                Component::CurDir => (),
+                _ => anyhow::bail!("Invalid path"),
+            }
+        }
+        absolute = clean;
+        let tail = absolute
+            .strip_prefix(&drive)?
+            .to_str()
+            .context("Invalid path")?;
+        (
+            drive.canonicalize()?,
+            if tail.is_empty() { "." } else { tail },
+        )
+    } else {
+        (root.canonicalize()?, rel)
+    };
     ensure!(
         !rel.is_empty() && !rel.contains([':', '\0', '\r', '\n']),
         "Invalid relative path"
@@ -79,6 +126,10 @@ fn path(root: &str, rel: &str) -> Result<PathBuf> {
                 .starts_with(&base),
         "Outside workspace"
     );
+    ensure!(
+        !p.starts_with(crate::home()?.canonicalize()?),
+        "Plugin data is private"
+    );
     if let Ok(target) = p.canonicalize() {
         if let Some(key) = std::env::var_os("MAGPIE_KEY_FILE") {
             ensure!(
@@ -101,9 +152,9 @@ fn read(p: &Path) -> Result<String> {
     ensure!(s.len() <= 1_048_576, "File too large");
     Ok(s)
 }
-fn perform(root: &str, name: &str, input: &V) -> Result<String> {
+fn perform(s: &Session, name: &str, input: &V) -> Result<String> {
     let rel = input["path"].as_str().context("Missing path")?;
-    let p = path(root, rel)?;
+    let p = path(s, rel)?;
     match name {
         "list_files" => {
             let mut names = fs::read_dir(p)?
@@ -154,7 +205,7 @@ fn perform(root: &str, name: &str, input: &V) -> Result<String> {
                 f.sync_all()?;
                 drop(f);
                 ensure!(
-                    path(root, rel)? == p && read(&p)? == original,
+                    path(s, rel)? == p && read(&p)? == original,
                     "File changed during edit"
                 );
                 fs::rename(&temp, &p)?;
@@ -182,17 +233,24 @@ pub async fn run(app: &App, s: &Session, n: i64, block: &V) -> Result<V> {
     let mut event = tool.clone();
     event["sessionUpdate"] = json!("tool_call");
     update(&s.id, event)?;
-    let request = Uuid::new_v4().to_string();
-    let (tx, rx) = oneshot::channel();
-    app.approvals
-        .lock()
-        .unwrap()
-        .insert(request.clone(), (s.id.clone(), tx));
-    send(
-        json!({"jsonrpc":"2.0","id":request,"method":"session/request_permission","params":{
+    let allowed = match (s.mode.as_str(), name) {
+        ("read-only" | "auto" | "full-access", "read_file" | "list_files") => true,
+        ("full-access", "edit_file") => true,
+        ("auto", "edit_file") => {
+            let request = Uuid::new_v4().to_string();
+            let (tx, rx) = oneshot::channel();
+            app.approvals
+                .lock()
+                .unwrap()
+                .insert(request.clone(), (s.id.clone(), tx));
+            send(
+                json!({"jsonrpc":"2.0","id":request,"method":"session/request_permission","params":{
   "sessionId":s.id,"toolCall":tool,"options":[{"optionId":"allow","name":"Allow once","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]}}),
-    )?;
-    let allowed = rx.await.unwrap_or(false);
+            )?;
+            rx.await.unwrap_or(false)
+        }
+        _ => false,
+    };
     let result = if allowed {
         let db = app.store.lock().unwrap();
         db.db.execute(
@@ -201,7 +259,7 @@ pub async fn run(app: &App, s: &Session, n: i64, block: &V) -> Result<V> {
         )?;
         let id = db.db.last_insert_rowid();
         drop(db);
-        let res = perform(&s.cwd, name, input);
+        let res = perform(s, name, input);
         let db = app.store.lock().unwrap();
         db.db.execute(
             "UPDATE actions SET state=?1 WHERE id=?2",

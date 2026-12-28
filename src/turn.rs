@@ -160,7 +160,7 @@ fn request(s: &Session, system: &str, messages: Vec<V>, summary: bool) -> V {
         obj["system"] = json!(system)
     }
     if !summary {
-        obj["tools"] = tools::definitions()
+        obj["tools"] = tools::definitions(&s.mode)
     }
     if s.model.contains("opus-5-6") {
         obj["thinking"] = json!({"type":"adaptive"});

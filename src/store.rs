@@ -18,6 +18,7 @@ pub struct Session {
     pub cwd: String,
     pub model: String,
     pub effort: String,
+    pub mode: String,
 }
 pub fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
@@ -45,6 +46,7 @@ impl Store {
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;
  CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,cwd TEXT NOT NULL,model TEXT NOT NULL,effort TEXT NOT NULL,title TEXT,updated TEXT NOT NULL);
  CREATE INDEX IF NOT EXISTS history ON sessions(updated DESC,id);
+ CREATE TABLE IF NOT EXISTS permissions(sid TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,mode TEXT NOT NULL CHECK(mode IN ('read-only','auto','full-access')));
  CREATE TABLE IF NOT EXISTS usage(sid TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,used INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS turns(n INTEGER PRIMARY KEY AUTOINCREMENT,sid TEXT REFERENCES sessions(id) ON DELETE CASCADE,question TEXT NOT NULL,answer TEXT,state TEXT NOT NULL,stamp TEXT NOT NULL);
  CREATE INDEX IF NOT EXISTS timeline ON turns(sid,n);
@@ -81,7 +83,7 @@ impl Store {
     }
     pub fn get(&self, id: &str) -> Result<Session> {
         Ok(self.db.query_row(
-            "SELECT id,cwd,model,effort FROM sessions WHERE id=?1",
+            "SELECT id,cwd,model,effort,coalesce(mode,'auto') FROM sessions LEFT JOIN permissions ON sid=id WHERE id=?1",
             [id],
             |r| {
                 Ok(Session {
@@ -89,6 +91,7 @@ impl Store {
                     cwd: r.get(1)?,
                     model: r.get(2)?,
                     effort: r.get(3)?,
+                    mode: r.get(4)?,
                 })
             },
         )?)
