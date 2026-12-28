@@ -2,14 +2,14 @@
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "arco-magpie",
   "displayName": "Magpie",
-  "version": "0.1.0",
-  "description": "Adds Magpie as an agent: the Arco Magpie harness, installed on this computer, talking to your own Magpie gateway.",
+  "version": "0.2.0",
+  "description": "Adds Magpie as an agent. PowerShell 7 finds Arco Magpie on Windows or installs the verified release from PPBOND/magpie-harness on GitHub.",
   "homepage": "https://github.com/PPBOND/magpie-harness/tree/main/kettu-plugin",
   "repository": "https://github.com/PPBOND/magpie-harness",
   "locales": {
     "zh-CN": {
       "title": "Magpie",
-      "description": "把 Magpie 添加为智能体：使用本机安装的 Arco Magpie harness，连接你自己的 Magpie 网关。"
+      "description": "把 Magpie 添加为智能体。通过 PowerShell 7 在 Windows 上查找程序，缺失时从 GitHub 的 PPBOND/magpie-harness 下载并校验安装。"
     }
   },
   "extensions": {
@@ -20,6 +20,7 @@
       "api": 1,
       "permissions": [
         "agents.register",
+        "process.run",
         "background"
       ],
       "background": {
@@ -29,14 +30,13 @@
         {
           "key": "program",
           "type": "file",
-          "required": true,
           "title": {
-            "en": "Program",
-            "zh-CN": "程序"
+            "en": "Custom program",
+            "zh-CN": "自定义程序"
           },
           "description": {
-            "en": "arco-magpie.exe, version 0.6.0 or later. Its installer puts it in %LOCALAPPDATA%\\Programs\\ArcoMagpie.",
-            "zh-CN": "arco-magpie.exe，0.6.0 或更高版本。安装脚本默认放在 %LOCALAPPDATA%\\Programs\\ArcoMagpie。"
+            "en": "Leave blank to check the install folder and PATH, then install from GitHub if missing. Select a trusted arco-magpie.exe (0.6.0+) to override.",
+            "zh-CN": "留空自动查找默认目录和 PATH，缺失时从 GitHub 安装。也可以指定可信的 arco-magpie.exe（0.6.0 或更高版本）。"
           }
         },
         {
