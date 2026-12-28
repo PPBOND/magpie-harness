@@ -1,0 +1,256 @@
+//! One immutable gateway configuration per process. Never retry an accepted prompt.
+use crate::delta::{Cache, Packed};
+use anthropic::{
+    Client,
+    streaming::EventStream,
+    transport::{Body, HttpClient, TransportError, client_fn},
+};
+use anyhow::{Context, Result, ensure};
+use http::Request;
+use serde_json::Value as V;
+use std::time::Duration;
+use uuid::Uuid;
+
+pub struct Gateway {
+    pub endpoint: String,
+    pub key: String,
+    http: reqwest::Client,
+}
+impl Gateway {
+    pub fn new(endpoint: String, key: String) -> Result<Self> {
+        let u = url::Url::parse(&endpoint)?;
+        ensure!(
+            u.username().is_empty()
+                && u.password().is_none()
+                && u.query().is_none()
+                && u.fragment().is_none()
+                && u.path() == "/",
+            "Use the gateway origin without /v1, credentials or query"
+        );
+        ensure!(
+            u.scheme() == "https"
+                || (u.scheme() == "http" && matches!(u.host_str(), Some("127.0.0.1" | "[::1]"))),
+            "Gateway requires HTTPS"
+        );
+        let http = reqwest::Client::builder()
+            .tls_backend_native()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(30))
+            .build()?;
+        Ok(Self {
+            endpoint: u.origin().ascii_serialization(),
+            key,
+            http,
+        })
+    }
+    pub fn client(&self, id: &str, cache: Cache) -> Result<Client> {
+        ensure!(
+            !self.key.is_empty(),
+            "Set MAGPIE_KEY_FILE or MAGPIE_API_KEY and restart the harness"
+        );
+        let scope = Uuid::parse_str(id)?.simple().to_string();
+        let http = self.http.clone();
+        let transport = client_fn(move |req, options| async move {
+            let Some(raw) = req
+                .body()
+                .as_bytes()
+                .filter(|b| b.len() >= 16384 && req.uri().path() == "/v1/messages")
+                .cloned()
+            else {
+                return HttpClient::send(&http, req, options).await;
+            };
+            let (parts, _) = req.into_parts();
+            let mut full = false;
+            loop {
+                let started = std::time::Instant::now();
+                let (data, dict, id) = (raw.clone(), cache.clone(), scope.clone());
+                let mut packet =
+                    tokio::task::spawn_blocking(move || Packed::pack(data, id, dict, full))
+                        .await
+                        .map_err(|_| TransportError::other("compression task stopped"))?
+                        .map_err(|_| TransportError::other("compression failed"))?;
+                let sent = packet.bytes.len();
+                let encode_us = started.elapsed().as_micros();
+                let mut upload = Request::from_parts(
+                    parts.clone(),
+                    Body::from(std::mem::take(&mut packet.bytes)),
+                );
+                packet.headers(upload.headers_mut());
+                let res = HttpClient::send(&http, upload, options.clone()).await?;
+                if std::env::var_os("MAGPIE_TIMINGS").is_some() {
+                    eprintln!(
+                        "magpie upload={} raw={} sent={} encode_us={} status={} dictionary_ack={}",
+                        if packet.previous.is_some() {
+                            "dcz"
+                        } else {
+                            "gzip"
+                        },
+                        raw.len(),
+                        sent,
+                        encode_us,
+                        res.status().as_u16(),
+                        res.headers().contains_key("x-magpie-kept-body")
+                    );
+                }
+                if packet.previous.is_some()
+                    && ((res.status() == 400
+                        && res
+                            .headers()
+                            .get("x-magpie-dictionary-miss")
+                            .is_some_and(|v| v == "1"))
+                        || res.status() == 415)
+                {
+                    cache.lock().unwrap().forget(&scope);
+                    full = true;
+                    continue;
+                }
+                if res.status().is_success() {
+                    packet.confirm(res.headers(), &cache)
+                }
+                return Ok(res);
+            }
+        });
+        Client::builder()
+            .base_url(&self.endpoint)
+            .api_key(&self.key)
+            .http_client(transport)
+            .max_retries(0)
+            .read_timeout(Duration::from_secs(600))
+            .build()
+            .map_err(|_| anyhow::anyhow!("Invalid gateway client configuration"))
+    }
+}
+
+pub struct Reply {
+    pub blocks: Vec<V>,
+    pub reason: String,
+    pub tokens: u64,
+}
+pub async fn stream(
+    client: &Client,
+    body: bytes::Bytes,
+    mut delta: impl FnMut(&str) -> Result<()>,
+) -> Result<Reply> {
+    let mut events: EventStream<V> = client
+        .post("/v1/messages")
+        .body("application/json", body)
+        .await
+        .map_err(|e| {
+            let status = e
+                .status()
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "transport or TLS failure".into());
+            anyhow::anyhow!("Magpie {status}. No automatic resend.")
+        })?;
+    let mut blocks = Vec::new();
+    let mut open = None;
+    let mut args = String::new();
+    let mut reason = None;
+    let mut tokens = 0;
+    let mut started = false;
+    while let Some(e) = events
+        .try_next()
+        .await
+        .map_err(|_| anyhow::anyhow!("Magpie stream failed; incomplete response excluded"))?
+    {
+        let index = e["index"].as_u64().map(|x| x as usize);
+        match e["type"].as_str().unwrap_or_default() {
+            "message_start" => {
+                ensure!(!started, "Duplicate message start");
+                started = true;
+                let u = &e["message"]["usage"];
+                tokens = [
+                    "input_tokens",
+                    "cache_read_input_tokens",
+                    "cache_creation_input_tokens",
+                ]
+                .iter()
+                .map(|k| u[*k].as_u64().unwrap_or(0))
+                .sum::<u64>();
+            }
+            "content_block_start" => {
+                ensure!(
+                    started && open.is_none() && index == Some(blocks.len()),
+                    "Unexpected block order"
+                );
+                let b = e["content_block"].clone();
+                ensure!(
+                    matches!(
+                        b["type"].as_str(),
+                        Some("text" | "tool_use" | "thinking" | "redacted_thinking")
+                    ),
+                    "Unsupported model output"
+                );
+                if let Some(txt) = b["text"].as_str() {
+                    delta(txt)?
+                }
+                args.clear();
+                open = Some(b);
+            }
+            "content_block_delta" => {
+                ensure!(index == Some(blocks.len()), "Unexpected delta index");
+                let b = open.as_mut().context("No open block")?;
+                let d = &e["delta"];
+                match d["type"].as_str().unwrap_or_default() {
+                    "text_delta" | "thinking_delta" | "signature_delta" => {
+                        let key = match d["type"].as_str() {
+                            Some("text_delta") => "text",
+                            Some("signature_delta") => "signature",
+                            _ => "thinking",
+                        };
+                        let s = d[key].as_str().context("Bad delta")?;
+                        if key == "text" {
+                            delta(s)?
+                        }
+                        if b[key].is_null() {
+                            b[key] = V::String(String::new())
+                        }
+                        if let V::String(current) = &mut b[key] {
+                            current.push_str(s)
+                        }
+                    }
+                    "input_json_delta" => {
+                        args.push_str(d["partial_json"].as_str().context("Bad tool arguments")?)
+                    }
+                    "citations_delta" => {}
+                    _ => anyhow::bail!("Unknown response delta"),
+                }
+            }
+            "content_block_stop" => {
+                ensure!(index == Some(blocks.len()), "Unexpected block stop");
+                let mut b = open.take().context("Missing block")?;
+                if b["type"] == "tool_use" {
+                    if !args.is_empty() {
+                        b["input"] = serde_json::from_str(&args)?
+                    }
+                    ensure!(
+                        b["input"].is_object() && b["id"].is_string() && b["name"].is_string(),
+                        "Incomplete tool request"
+                    );
+                }
+                blocks.push(b)
+            }
+            "message_delta" => {
+                if let Some(v) = e["delta"]["stop_reason"].as_str() {
+                    reason = Some(v.to_string())
+                }
+                tokens += e["usage"]["output_tokens"].as_u64().unwrap_or(0);
+            }
+            "message_stop" => {
+                ensure!(
+                    started && open.is_none() && !blocks.is_empty(),
+                    "Incomplete response"
+                );
+                return Ok(Reply {
+                    blocks,
+                    reason: reason.context("Missing stop reason")?,
+                    tokens,
+                });
+            }
+            "error" => anyhow::bail!("Magpie rejected the stream"),
+            _ => {}
+        }
+    }
+    anyhow::bail!("Stream ended before message_stop")
+}

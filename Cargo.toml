@@ -1,0 +1,21 @@
+[package]
+name = "arco-magpie"
+version = "0.1.1"
+edition = "2024"
+
+[dependencies]
+anthropic = { version = "=0.5.0", default-features = false, features = ["reqwest-0_13"] }
+anyhow = "1"
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+flate2 = "1"
+http = "1"
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "stream"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "io-std", "sync", "time", "process", "fs"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+zstd = "0.13"

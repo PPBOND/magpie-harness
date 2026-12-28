@@ -1,0 +1,340 @@
+mod delta;
+mod store;
+mod tools;
+mod turn;
+mod wire;
+
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value as V, json};
+use std::{
+    collections::HashMap,
+    env,
+    io::Write,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+use store::{Session, Store, project};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
+    sync::oneshot,
+};
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const DEFAULT_MODEL: &str = "claude/claude-opus-5-6";
+const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+type Approvals = Mutex<HashMap<String, (String, oneshot::Sender<bool>)>>;
+struct App {
+    store: Mutex<Store>,
+    gw: wire::Gateway,
+    models: Vec<String>,
+    effort: String,
+    window: u64,
+    cache: delta::Cache,
+    busy: Mutex<HashMap<String, Option<oneshot::Sender<()>>>>,
+    approvals: Approvals,
+}
+fn send(v: V) -> Result<()> {
+    let mut line = serde_json::to_vec(&v)?;
+    line.push(b'\n');
+    let mut out = std::io::stdout().lock();
+    out.write_all(&line)?;
+    out.flush()?;
+    Ok(())
+}
+fn update(id: &str, event: V) -> Result<()> {
+    send(
+        json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":id,"update":event}}),
+    )
+}
+fn reply(id: V, answer: Result<V>) -> Result<()> {
+    match answer {
+        Ok(result) => send(json!({"jsonrpc":"2.0","id":id,"result":result})),
+        Err(e) => {
+            send(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32603,"message":e.to_string()}}))
+        }
+    }
+}
+fn options(app: &App, model: &str, effort: &str) -> V {
+    let mut v = vec![
+        json!({"id":"model","name":"Model","category":"model","type":"select","currentValue":model,"options":app.models.iter().map(|x|json!({"value":x,"name":x})).collect::<Vec<_>>()}),
+    ];
+    if model.contains("opus-5-6") {
+        v.push(json!({"id":"effort","name":"Reasoning","category":"thought_level","type":"select","currentValue":effort,"options":EFFORTS.map(|v|json!({"value":v,"name":v}))}))
+    }
+    json!({"configOptions":v})
+}
+fn session_info(app: &App, s: &Session) -> V {
+    let mut v = options(app, &s.model, &s.effort);
+    v["sessionId"] = json!(s.id);
+    v["availableCommands"] = json!([
+ {"name":"remember","description":"Save one project note","input":{"hint":"note"}},
+ {"name":"memory","description":"List project notes"},
+ {"name":"forget","description":"Forget one note","input":{"hint":"id"}},
+ {"name":"history","description":"Search project history locally","input":{"hint":"query"}},
+ {"name":"compact","description":"Checkpoint earlier turns, keeping full history"}]);
+    v
+}
+fn command(
+    app: &Arc<App>,
+    method: &str,
+    p: &V,
+    attached: &mut HashMap<String, String>,
+) -> Result<V> {
+    let db = app.store.lock().unwrap();
+    let id = p["sessionId"].as_str().unwrap_or("");
+    let cwd = || project(p["cwd"].as_str().context("Missing project directory")?);
+    match method {
+        "initialize" => Ok(
+            json!({"protocolVersion":1,"agentInfo":{"name":"arco-magpie","title":"Magpie","version":VERSION},"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true},"sessionCapabilities":{"list":{},"resume":{},"options":{},"close":{},"delete":{}}},"authMethods":[]}),
+        ),
+        "session/options" => Ok(options(app, &app.models[0], &app.effort)),
+        "session/list" => {
+            let offset = p["cursor"].as_str().unwrap_or("0").parse::<i64>()?;
+            ensure!((0..i64::MAX - 51).contains(&offset), "Invalid cursor");
+            let filter = p["cwd"].as_str().map(project).transpose()?;
+            db.list(filter.as_deref(), offset)
+        }
+        "session/new" | "session/load" | "session/resume" => {
+            ensure!(
+                !p["mcpServers"].as_array().is_some_and(|x| !x.is_empty()),
+                "External MCP not supported"
+            );
+            let path = cwd()?;
+            let s = if method == "session/new" {
+                db.new_session(&path, &app.models[0], &app.effort)?
+            } else {
+                let _guard = db.lease(id)?;
+                let s = db.get(id)?;
+                ensure!(s.cwd == path, "Session belongs to another project");
+                ensure!(app.models.contains(&s.model), "Saved model not configured");
+                db.recover(id)?;
+                if method == "session/load" {
+                    turn::replay(&db, id)?
+                }
+                s
+            };
+            attached.insert(s.id.clone(), path);
+            Ok(session_info(app, &s))
+        }
+        "session/close" | "session/delete" => {
+            let _guard = db.lease(id)?;
+            if method == "session/delete" {
+                db.db.execute("DELETE FROM sessions WHERE id=?1", [id])?;
+            } else {
+                db.db
+                    .execute("DELETE FROM sessions WHERE id=?1 AND title IS NULL", [id])?;
+            }
+            attached.remove(id);
+            app.cache.lock().unwrap().forget(&id.replace('-', ""));
+            Ok(json!({}))
+        }
+        "session/set_model" | "session/set_config_option" => {
+            let _guard = db.lease(id)?;
+            let s = db.get(id)?;
+            ensure!(attached.get(id) == Some(&s.cwd), "Load session first");
+            let (k, v) = if method == "session/set_model" {
+                ("model", &p["modelId"])
+            } else {
+                (p["configId"].as_str().unwrap_or(""), &p["value"])
+            };
+            let val = v.as_str().context("Value must be text")?;
+            match k {
+                "model" if app.models.iter().any(|m| m == val) => db
+                    .db
+                    .execute("UPDATE sessions SET model=?1 WHERE id=?2", [val, id])?,
+                "effort" if EFFORTS.contains(&val) && s.model.contains("opus-5-6") => db
+                    .db
+                    .execute("UPDATE sessions SET effort=?1 WHERE id=?2", [val, id])?,
+                _ => bail!("Invalid option"),
+            };
+            let s = db.get(id)?;
+            Ok(options(app, &s.model, &s.effort))
+        }
+        _ => bail!("Unsupported method"),
+    }
+}
+fn dispatch(app: &Arc<App>, mut req: V, attached: &mut HashMap<String, String>) -> Result<()> {
+    let id = req["id"].take();
+    if req.get("method").is_none() {
+        if let Some(k) = id.as_str()
+            && let Some((_, tx)) = app.approvals.lock().unwrap().remove(k)
+        {
+            let x = &req["result"]["outcome"];
+            let _ = tx.send(x["outcome"] == "selected" && x["optionId"] == "allow");
+        }
+        return Ok(());
+    }
+    let method = req["method"].as_str().unwrap_or("").to_string();
+    let p = req["params"].take();
+    let sid = p["sessionId"].as_str().unwrap_or("");
+    if method == "session/cancel" {
+        if let Some(Some(tx)) = app.busy.lock().unwrap().get_mut(sid).map(Option::take) {
+            let _ = tx.send(());
+        }
+        if !id.is_null() {
+            reply(id, Ok(json!({})))?
+        }
+        return Ok(());
+    }
+    if id.is_null() {
+        return Ok(());
+    }
+    if method == "session/prompt" {
+        let start = (|| -> Result<_> {
+            let db = app.store.lock().unwrap();
+            let guard = db.lease(sid)?;
+            let s = db.get(sid)?;
+            ensure!(
+                attached.get(sid) == Some(&s.cwd) && project(&s.cwd)? == s.cwd,
+                "Load the original project before sending"
+            );
+            Ok((guard, s))
+        })();
+        let (guard, s) = match start {
+            Ok(v) => v,
+            Err(e) => return reply(id, Err(e)),
+        };
+        let (tx, rx) = oneshot::channel();
+        let mut busy = app.busy.lock().unwrap();
+        if busy.len() >= 6 || busy.contains_key(sid) {
+            return reply(id, Err(anyhow::anyhow!("Busy; no prompt was sent")));
+        }
+        busy.insert(s.id.clone(), Some(tx));
+        drop(busy);
+        let app = app.clone();
+        let mut p = p;
+        tokio::spawn(async move {
+            let result = turn::prompt(&app, &s, p["prompt"].take(), rx).await;
+            app.approvals
+                .lock()
+                .unwrap()
+                .retain(|_, (owner, _)| owner != &s.id);
+            app.busy.lock().unwrap().remove(&s.id);
+            drop(guard);
+            let _ = reply(id, result.map(|reason| json!({"stopReason":reason})));
+        });
+        return Ok(());
+    }
+    reply(id, command(app, &method, &p, attached))
+}
+fn home() -> Result<PathBuf> {
+    if let Some(path) = env::var_os("ARCO_MAGPIE_HOME") {
+        return Ok(path.into());
+    }
+    Ok(PathBuf::from(
+        env::var_os("LOCALAPPDATA")
+            .or_else(|| env::var_os("HOME"))
+            .context("Missing home")?,
+    )
+    .join("ArcoMagpie"))
+}
+fn main() -> Result<()> {
+    let args: Vec<_> = env::args().skip(1).collect();
+    if matches!(args.first().map(String::as_str), Some("--version" | "-V")) {
+        println!("arco-magpie {VERSION}");
+        return Ok(());
+    }
+    if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
+        println!(
+            "arco-magpie [acp]  |  --version\nConfiguration: MAGPIE_BASE_URL, MAGPIE_KEY_FILE or MAGPIE_API_KEY, MAGPIE_MODELS, MAGPIE_EFFORT, ARCO_MAGPIE_HOME"
+        );
+        return Ok(());
+    }
+    ensure!(args.is_empty() || args == ["acp"], "Expected acp or --help");
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(3)
+        .enable_all()
+        .build()?
+        .block_on(serve())
+}
+async fn serve() -> Result<()> {
+    let root = home()?;
+    ensure!(root.is_absolute(), "ARCO_MAGPIE_HOME must be absolute");
+    let url =
+        env::var("MAGPIE_BASE_URL").context("Set MAGPIE_BASE_URL to your HTTPS gateway origin")?;
+    let key = if let Some(path) = env::var_os("MAGPIE_KEY_FILE") {
+        let file = PathBuf::from(path);
+        ensure!(file.is_absolute(), "Use an absolute key file path");
+        std::fs::read_to_string(file).context("Cannot read gateway key file")?
+    } else {
+        env::var("MAGPIE_API_KEY").unwrap_or_default()
+    };
+    let key = key.trim().to_owned();
+    ensure!(
+        key.is_ascii() && !key.contains(char::is_whitespace),
+        "Expected a single gateway key"
+    );
+    let gw = wire::Gateway::new(url, key)?;
+    let models: Vec<_> = env::var("MAGPIE_MODELS")
+        .unwrap_or_else(|_| DEFAULT_MODEL.into())
+        .split(',')
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .map(String::from)
+        .collect();
+    ensure!(!models.is_empty(), "Empty model list");
+    let effort = env::var("MAGPIE_EFFORT").unwrap_or_else(|_| "high".into());
+    ensure!(EFFORTS.contains(&effort.as_str()), "Unknown effort");
+    let window = env::var("MAGPIE_CONTEXT_WINDOW")
+        .unwrap_or_else(|_| "1000000".into())
+        .parse::<u64>()?;
+    ensure!(
+        (16384..=4000000).contains(&window),
+        "Invalid context window"
+    );
+    let db = Store::open(&root)?;
+    db.db.execute(
+        "CREATE TABLE IF NOT EXISTS origin(url TEXT PRIMARY KEY)",
+        [],
+    )?;
+    db.db.execute(
+        "INSERT INTO origin SELECT ?1 WHERE NOT EXISTS(SELECT 1 FROM origin)",
+        [&gw.endpoint],
+    )?;
+    ensure!(
+        db.db
+            .query_row("SELECT url FROM origin", [], |r| r.get::<_, String>(0))?
+            == gw.endpoint,
+        "Use a different ARCO_MAGPIE_HOME for another gateway"
+    );
+    let app = Arc::new(App {
+        store: Mutex::new(db),
+        gw,
+        models,
+        effort,
+        window,
+        cache: Default::default(),
+        busy: Default::default(),
+        approvals: Default::default(),
+    });
+    let mut reader = BufReader::new(tokio::io::stdin());
+    let pool = Arc::downgrade(&app.cache);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            let Some(pool) = pool.upgrade() else { break };
+            pool.lock().unwrap().expire();
+        }
+    });
+    let mut attached = HashMap::new();
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        const LIMIT: u64 = 32 * 1024 * 1024;
+        if (&mut reader)
+            .take(LIMIT + 1)
+            .read_until(b'\n', &mut buf)
+            .await?
+            == 0
+        {
+            break;
+        }
+        ensure!(buf.len() <= LIMIT as usize, "Input exceeds 32 MiB");
+        match serde_json::from_slice(&buf) {
+            Ok(v) if matches!(v, V::Object(_)) => dispatch(&app, v, &mut attached)?,
+            _ => send(
+                json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Malformed JSON-RPC input"}}),
+            )?,
+        }
+    }
+    Ok(())
+}

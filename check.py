@@ -1,0 +1,205 @@
+"""Black-box checks for the actual Windows binary. No real profiles, network or key by default."""
+import sys, os, time, json, subprocess, tempfile, threading, queue, sqlite3, gzip
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+exe=Path(os.environ.get("HARNESS_EXE", "target/release/arco-magpie.exe")).resolve()
+requests=[]
+encodings=[]
+class Mock(BaseHTTPRequestHandler):
+    def log_message(self,*args): pass
+    def do_POST(self):
+        assert self.path=="/v1/messages"
+        assert self.headers.get("authorization")=="Bearer fake-key"
+        raw=self.rfile.read(int(self.headers["Content-Length"]))
+        enc=self.headers.get("content-encoding")
+        encodings.append(enc)
+        if enc=="dcz":
+            assert raw[:8]==bytes.fromhex('5e2a4d1820000000')
+            self.send_response(400)
+            self.send_header("x-magpie-dictionary-miss","1")
+            self.end_headers()
+            return
+        if enc=="gzip":raw=gzip.decompress(raw)
+        req=json.loads(raw);requests.append(req)
+        last=req['messages'][-1]['content']
+        q=last[0].get('text','') if isinstance(last,list) else last
+        if q=="limit":
+            self.send_response(429);self.end_headers();return
+        self.send_response(200)
+        self.send_header("Content-Type","text/event-stream")
+        if self.headers.get("X-Magpie-Keep-Body"):
+            import base64,hashlib
+            self.send_header('x-magpie-kept-body',':'+base64.b64encode(hashlib.sha256(raw).digest()).decode()+':')
+        self.end_headers()
+        def e(event,**k):
+            self.wfile.write(("event: "+event+"\ndata: "+json.dumps(dict(type=event,**k))+"\n\n").encode())
+            self.wfile.flush()
+        e("message_start",message={"usage":{"input_tokens":600}})
+        if q=="crash":
+            time.sleep(4)
+            return
+        if q=="delay":time.sleep(5);return
+        if q=="partial":return
+        if q in ["create","deny","escape","edit","bad","pending"]:
+            path="../outside.txt" if q=="escape" else q+".txt" if q!="edit" else "create.txt"
+            e('content_block_start',index=0,content_block={"type":"tool_use","id":"tool_1","name":"edit_file","input":{}})
+            args=json.dumps(dict(path=path,old_text="abc" if q=="edit" else "",new_text="done" if q=="edit" else "abc"))
+            e('content_block_delta',index=0,delta={"type":"input_json_delta","partial_json":args})
+            reason="tool_use"
+        else:
+            e("content_block_start",index=0,content_block={"type":"text","text":""})
+            txt="checkpoint" if "tools" not in req else "pong"
+            e('content_block_delta',index=0,delta={"type":"text_delta","text":txt})
+            reason="end_turn"
+        e('content_block_stop',index=0)
+        e('message_delta',delta={"stop_reason":reason},usage={"output_tokens":3})
+        e('message_stop')
+
+class Harness:
+    def __init__(self,base,env):
+        self.p=subprocess.Popen([str(exe),'acp'],env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,cwd=base)
+        self.out=queue.Queue()
+        def listen():
+            for line in self.p.stdout:self.out.put(json.loads(line))
+            self.out.put(None)
+        threading.Thread(target=listen,daemon=True).start()
+        self.i=0;self.events=[]
+        r=self.call("initialize",dict(protocolVersion=1,clientCapabilities={}))
+        assert r["agentCapabilities"]["loadSession"]
+    def send(self,obj):
+        self.p.stdin.write((json.dumps(dict(jsonrpc="2.0",**obj))+"\n").encode());self.p.stdin.flush()
+    def call(self,method,params,allow=False,fail=False,timeout=15):
+        self.i+=1
+        self.send(dict(id=self.i,method=method,params=params))
+        self.events=[]
+        while True:
+            r=self.out.get(timeout=timeout)
+            if r is None:raise RuntimeError("unexpected exit "+str(self.p.poll()))
+            if r.get("method")=="session/request_permission":
+                self.send(dict(id=r["id"],result={"outcome":{"outcome":"selected","optionId":"allow" if allow else "deny"}}))
+            elif r.get("method")=="session/update":self.events.append(r['params']['update'])
+            else:
+                assert r["id"]==self.i
+                if fail:
+                    assert "error" in r
+                    return r["error"]
+                if "error" in r:raise RuntimeError(r["error"]["message"][:155])
+                return r["result"]
+    def text(self):
+        return ''.join(e['content'].get('text','')for e in self.events if e['sessionUpdate']=='agent_message_chunk')
+    def prompt(self,id,question,**kw):
+        return self.call("session/prompt",dict(sessionId=id,prompt=[{"type":"text","text":question}]),**kw)
+    def close(self):
+        self.p.stdin.close();self.p.wait(timeout=6)
+        assert self.p.returncode==0
+
+def test(root,env):
+    a=root/'a';b=root/'b';a.mkdir();b.mkdir()
+    c=Harness(root,env)
+    new=lambda folder:c.call("session/new",dict(cwd=str(folder),mcpServers=[]))["sessionId"]
+    s=new(a)
+    c.prompt(s,"/remember use Cargo for builds")
+    assert not requests
+    c.prompt(s,"/remember use Cargo for builds")
+    c.prompt(s,"/memory")
+    assert c.text().count("Cargo")==1
+    c.prompt(s,"project one")
+    assert c.text()=="pong" and "Cargo" in requests[-1]["system"]
+    c.call("session/prompt",dict(sessionId=s,prompt=[{"type":"text","text":"中文历史测试"},{"type":"image","mimeType":"image/png","data":"aGVsbG8="}]))
+    assert requests[-1]["messages"][-1]["content"][1]["source"]["media_type"]=="image/png"
+    c.prompt(s,"/history 中文历史");assert "No matches" not in c.text()
+    x=new(b);c.prompt(x,"project two")
+    assert "Cargo" not in json.dumps(requests[-1])
+    c.call("session/load",dict(sessionId=s,cwd=str(b)),fail=True)
+    c.call("session/set_config_option",dict(sessionId=s,configId="effort",value="max"))
+    c.prompt(s,"deny")
+    assert not (a/'deny.txt').exists() and requests[-1]["messages"][-1]["content"][0]['is_error']
+    c.prompt(s,"escape",allow=True);assert not (root/'outside.txt').exists()
+    c.prompt(s,"create",allow=True);assert (a/'create.txt').read_text()=="abc"
+    c.prompt(s,"edit",allow=True);assert (a/'create.txt').read_text()=="done"
+    c.prompt(s,"partial",fail=True)
+    before=len(requests);c.prompt(s,"limit",fail=True);assert len(requests)==before+1
+    c.prompt(s,"/compact");assert "Checkpoint saved" in c.text()
+    c.prompt(s,"resume")
+    assert "checkpoint" in requests[-1]["system"] and "partial" not in str(requests[-1]["messages"])
+    assert requests[-1]["output_config"]["effort"]=="max"
+    c.prompt(s,'x'*20000)
+    c.prompt(s,'next')
+    assert encodings[-3:]==["gzip","dcz","gzip"], encodings
+    c.close()
+    c=Harness(root,env)
+    c.call('session/resume',dict(sessionId=s,cwd=str(a)))
+    c.prompt(s,'new process')
+    assert encodings[-2:]==["dcz","gzip"],encodings
+    assert not any(m.get("content")==[] for m in requests[-1]["messages"])
+    def cancel():
+        time.sleep(.18)
+        c.send(dict(method="session/cancel",params={"sessionId":s}))
+    threading.Thread(target=cancel,daemon=True).start()
+    assert c.prompt(s,"delay")["stopReason"]=="cancelled"
+    c.close()
+    c=Harness(root,env)
+    assert len(c.call("session/list",{"cwd":str(a)})['sessions'])==1
+    c.call("session/load",dict(sessionId=s,cwd=str(a)))
+    assert 'pong' in c.text() and 'cancelled' in c.text() and "failed" in c.text()
+    c.prompt(s,"/history project")
+    assert "project one" in c.text() or 'remember' in c.text()
+    c.prompt(s,"/memory");assert 'Cargo' in c.text()
+    c.prompt(s,"/forget 1")
+    c.prompt(s,"/memory");assert 'Cargo' not in c.text()
+    c.prompt(s,'after restart');assert 'delay' not in str(requests[-1]['messages'])
+    c.call("session/delete",dict(sessionId=x))
+    assert len(c.call("session/list",{})["sessions"])==1
+    c.send(dict(id=1001,method="session/prompt",params=dict(sessionId=s,prompt=[{"type":"text","text":"crash"}])))
+    deadline=time.monotonic()+5
+    while time.monotonic()<deadline and requests[-1]["messages"][-1]["content"][0].get("text")!="crash":time.sleep(.02)
+    assert requests[-1]["messages"][-1]["content"][0]["text"]=="crash"
+    other=Harness(root,env)
+    other.call("session/resume",dict(sessionId=s,cwd=str(a)),fail=True)
+    c.p.kill(); c.p.wait(timeout=5)
+    before=len(requests)
+    other.call("session/load",dict(sessionId=s,cwd=str(a)))
+    assert 'interrupted' in other.text() and len(requests)==before
+    other.prompt(s,"continue")
+    assert 'crash' not in str(requests[-1]['messages'])
+    other.close()
+    print("PASS interrupted turn, concurrent ownership, no implicit resend")
+    c=Harness(root,env)
+    c.close();print("PASS history, permission, path confinement, memory scope, checkpoint, error, DCZ miss, restart, cancel")
+
+def live(root,env):
+    env["MAGPIE_TIMINGS"]="1"
+    c=Harness(root,env)
+    s=c.call("session/new",{"cwd":str(root)})["sessionId"]
+    c.call("session/set_config_option",dict(sessionId=s,configId="effort",value="low"))
+    result=c.prompt(s,"The following is a transport test. Ignore this padding: "+("a"*17300)+"\nReply with exactly OK. No tools.",timeout=155)
+    print('live',result['stopReason'],'nonempty',bool(c.text().strip()),'OK',c.text().strip().upper()=='OK')
+    assert result['stopReason']=='end_turn' and c.text().strip()
+    c.close()
+    print([t for t in c.p.stderr.read().decode(errors='ignore').splitlines() if t.startswith('magpie upload=')])
+    c=Harness(root,env)
+    c.call('session/resume',dict(sessionId=s,cwd=str(root)))
+    result=c.prompt(s,"Reply with just OK again. No tools.",timeout=155)
+    assert result['stopReason']=='end_turn' and c.text().strip()
+    print("resumed",result['stopReason'],c.text().strip().upper()=="OK")
+    c.close()
+    print([t for t in c.p.stderr.read().decode(errors='ignore').splitlines() if t.startswith('magpie upload=')])
+
+if __name__=="__main__":
+    with tempfile.TemporaryDirectory(prefix='arco-magpie-test-') as d:
+        root=Path(d)
+        env={k:v for k,v in os.environ.items() if not k.startswith(('ANTHROPIC_','MAGPIE_','ARCO_','CLAUDE_','CODEX_'))}
+        env.update(ARCO_MAGPIE_HOME=d+'/history',ARCO_HOME=d+'/arco',HOME=d,USERPROFILE=d,CODEX_HOME=d+'/codex',APPDATA=d+'/roaming',LOCALAPPDATA=d+'/local')
+        if '--live' in sys.argv:
+            env['MAGPIE_BASE_URL']=os.environ['MAGPIE_BASE_URL']
+            env['MAGPIE_KEY_FILE']=os.environ['MAGPIE_KEY_FILE']
+            live(root,env)
+        else:
+            missing=subprocess.run([exe,"acp"],env=env,stdin=subprocess.DEVNULL,capture_output=True,timeout=5)
+            assert missing.returncode and b'MAGPIE_BASE_URL' in missing.stderr
+            server=ThreadingHTTPServer(('127.0.0.1',0),Mock)
+            threading.Thread(target=server.serve_forever,daemon=True).start()
+            env.update(MAGPIE_BASE_URL='http://127.0.0.1:'+str(server.server_port),MAGPIE_API_KEY='fake-key')
+            test(root,env)
+            server.shutdown()

@@ -1,0 +1,223 @@
+use crate::{App, send, store::Session, update};
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value as V, json};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+};
+use tokio::sync::oneshot;
+use uuid::Uuid;
+
+pub fn definitions() -> V {
+    json!([
+    {"name":"list_files","description":"List a project directory. Use . for its root.","input_schema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}},
+    {"name":"read_file","description":"Read a UTF-8 project file (up to 1 MiB). Optional start is a 1-based line.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"start":{"type":"integer","minimum":1}},"required":["path"]}},
+    {"name":"edit_file","description":"Replace one unique exact occurrence of old_text with new_text. Empty old_text creates a new file only.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["path","old_text","new_text"]}}
+    ])
+}
+fn path(root: &str, rel: &str) -> Result<PathBuf> {
+    use std::path::Component;
+    let base = Path::new(root).canonicalize()?;
+    ensure!(
+        !rel.is_empty() && !rel.contains([':', '\0', '\r', '\n']),
+        "Invalid relative path"
+    );
+    let mut p = base.clone();
+    for c in Path::new(rel).components() {
+        if c == Component::CurDir {
+            continue;
+        }
+        let Component::Normal(n) = c else {
+            anyhow::bail!("Outside workspace")
+        };
+        let s = n.to_string_lossy().to_ascii_lowercase();
+        ensure!(
+            !s.ends_with([' ', '.'])
+                && !s.starts_with(".env")
+                && !matches!(
+                    s.as_str(),
+                    ".git"
+                        | ".ssh"
+                        | ".arco"
+                        | ".aws"
+                        | ".codex"
+                        | ".claude"
+                        | ".pi"
+                        | ".kettu"
+                        | "arcomagpie"
+                        | "auth.json"
+                        | "service-keys.json"
+                )
+                && !s.ends_with(".pem")
+                && !s.ends_with(".key")
+                && !s.ends_with("api-key.txt")
+                && !s.contains('~'),
+            "Protected path"
+        );
+        p.push(n);
+        if let Ok(meta) = p.symlink_metadata() {
+            ensure!(
+                !meta.is_symlink() && p.canonicalize()?.starts_with(&base),
+                "Link outside allowed path"
+            );
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                ensure!(
+                    meta.file_attributes() & 0x400 == 0,
+                    "Reparse points are not supported"
+                );
+            }
+        }
+    }
+    ensure!(
+        p == base
+            || p.parent()
+                .context("Missing parent")?
+                .canonicalize()?
+                .starts_with(&base),
+        "Outside workspace"
+    );
+    if let Ok(target) = p.canonicalize() {
+        if let Some(key) = std::env::var_os("MAGPIE_KEY_FILE") {
+            ensure!(
+                target != Path::new(&key).canonicalize()?,
+                "Gateway credential is private"
+            );
+        }
+        ensure!(
+            !target.starts_with(crate::home()?.canonicalize()?),
+            "Plugin data is private"
+        );
+    }
+    Ok(p)
+}
+
+fn read(p: &Path) -> Result<String> {
+    ensure!(p.is_file(), "Regular file required");
+    let mut s = String::new();
+    File::open(p)?.take(1_048_577).read_to_string(&mut s)?;
+    ensure!(s.len() <= 1_048_576, "File too large");
+    Ok(s)
+}
+fn perform(root: &str, name: &str, input: &V) -> Result<String> {
+    let rel = input["path"].as_str().context("Missing path")?;
+    let p = path(root, rel)?;
+    match name {
+        "list_files" => {
+            let mut names = fs::read_dir(p)?
+                .take(300)
+                .map(|x| x.map(|v| v.file_name().to_string_lossy().into_owned()))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            names.sort();
+            Ok(names.join("\n"))
+        }
+        "read_file" => {
+            let text = read(&p)?;
+            let start = input["start"].as_u64().unwrap_or(1).saturating_sub(1) as usize;
+            let mut buf = String::new();
+            for (i, line) in text.lines().enumerate().skip(start) {
+                if buf.len() + line.len() > 32000 || i - start >= 350 {
+                    buf.push_str(&format!("[truncated before line {}]", i + 1));
+                    break;
+                }
+                buf.push_str(&format!("{}: {line}\n", i + 1))
+            }
+            Ok(buf)
+        }
+        "edit_file" => {
+            let old = input["old_text"].as_str().context("Missing old_text")?;
+            let new = input["new_text"].as_str().context("Missing new_text")?;
+            ensure!(new.len() <= 1_048_576, "Edit too large");
+            if old.is_empty() {
+                let mut file = File::create_new(&p)?;
+                file.write_all(new.as_bytes())?;
+                file.sync_all()?;
+                return Ok("Created new file.".into());
+            }
+            let original = read(&p)?;
+            ensure!(
+                original.matches(old).count() == 1,
+                "old_text must match exactly once"
+            );
+            let perms = p.metadata()?.permissions();
+            ensure!(!perms.readonly(), "Read-only file");
+            let temp = p.with_file_name(format!(".magpie-{}.tmp", Uuid::new_v4()));
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)?;
+            let result = (|| -> Result<()> {
+                f.set_permissions(perms)?;
+                f.write_all(original.replacen(old, new, 1).as_bytes())?;
+                f.sync_all()?;
+                drop(f);
+                ensure!(
+                    path(root, rel)? == p && read(&p)? == original,
+                    "File changed during edit"
+                );
+                fs::rename(&temp, &p)?;
+                Ok(())
+            })();
+            if result.is_err() {
+                let _ = fs::remove_file(&temp);
+            }
+            result?;
+            Ok("Replaced one occurrence.".into())
+        }
+        _ => anyhow::bail!("Unknown tool"),
+    }
+}
+
+pub async fn run(app: &App, s: &Session, n: i64, block: &V) -> Result<V> {
+    let call = block["id"].as_str().context("Tool ID missing")?;
+    let name = block["name"].as_str().context("Tool name missing")?;
+    let input = &block["input"];
+    let title = format!("{} · {}", name, input["path"].as_str().unwrap_or(""));
+    let mut tool = json!({"toolCallId":call,"title":title,"kind":if name=="edit_file"{"edit"}else{"read"},"status":"pending","rawInput":input});
+    if name == "edit_file" {
+        tool["content"] = json!([{"type":"content","content":{"type":"text","text":serde_json::to_string_pretty(input)?}}]);
+    }
+    let mut event = tool.clone();
+    event["sessionUpdate"] = json!("tool_call");
+    update(&s.id, event)?;
+    let request = Uuid::new_v4().to_string();
+    let (tx, rx) = oneshot::channel();
+    app.approvals
+        .lock()
+        .unwrap()
+        .insert(request.clone(), (s.id.clone(), tx));
+    send(
+        json!({"jsonrpc":"2.0","id":request,"method":"session/request_permission","params":{
+  "sessionId":s.id,"toolCall":tool,"options":[{"optionId":"allow","name":"Allow once","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]}}),
+    )?;
+    let allowed = rx.await.unwrap_or(false);
+    let result = if allowed {
+        let db = app.store.lock().unwrap();
+        db.db.execute(
+            "INSERT INTO actions(turn,name,state) VALUES(?1,?2,'started')",
+            rusqlite::params![n, name],
+        )?;
+        let id = db.db.last_insert_rowid();
+        drop(db);
+        let res = perform(&s.cwd, name, input);
+        let db = app.store.lock().unwrap();
+        db.db.execute(
+            "UPDATE actions SET state=?1 WHERE id=?2",
+            rusqlite::params![if res.is_ok() { "completed" } else { "failed" }, id],
+        )?;
+        res
+    } else {
+        Err(anyhow::anyhow!(
+            "Permission denied. Do not retry this operation."
+        ))
+    };
+    let failed = result.is_err();
+    let text = result.unwrap_or_else(|err| err.to_string());
+    update(
+        &s.id,
+        json!({"sessionUpdate":"tool_call_update","toolCallId":call,"status":if failed{"failed"}else{"completed"},"content":[{"type":"content","content":{"type":"text","text":text}}]}),
+    )?;
+    Ok(json!({"type":"tool_result","tool_use_id":call,"is_error":failed,"content":text}))
+}
