@@ -54,7 +54,9 @@ class Mock(BaseHTTPRequestHandler):
         def e(event,**k):
             self.wfile.write(("event: "+event+"\ndata: "+json.dumps(dict(type=event,**k))+"\n\n").encode())
             self.wfile.flush()
-        e("message_start",message={"usage":{"input_tokens":600}})
+        usage={"input_tokens":600}
+        if q=="project one": usage["output_tokens"]=1
+        e("message_start",message={"usage":usage})
         if q=="crash":
             time.sleep(4)
             return
@@ -88,6 +90,10 @@ class Mock(BaseHTTPRequestHandler):
             args=json.dumps(dict(path="lines.txt",old_text="one\ntwo",new_text="a\nb"))
             e('content_block_delta',index=0,delta={"type":"input_json_delta","partial_json":args})
             reason="tool_use"
+        elif q.startswith("ps:"):
+            input=json.loads(q[3:])
+            e('content_block_start',index=0,content_block=dict(type='tool_use',id='ps',name='powershell',input=input))
+            reason='tool_use'
         elif q.startswith("tool:"):
             name,path=q[5:].split(":",1)
             e('content_block_start',index=0,content_block={"type":"tool_use","id":"tool_1","name":name,"input":{}})
@@ -333,11 +339,16 @@ def permissions(root,env):
     tool("edit_file","denied.txt",False,1)
     tool("edit_file","ok.txt",True,1,True)
     tool("read_file","../ok.txt",False)
+    tool("edit_file","granted.txt",True,1,"always")
+    tool("edit_file","also-granted.txt",True)
+    assert mode(choose("accept-edits"))=="accept-edits"
+    tool("edit_file","accepted.txt",True)
+    tool("edit_file","../still-outside.txt",False)
     assert mode(choose("read-only"))=="read-only"
     tool("list_files",".",True)
     tool("edit_file","no.txt",False,allow=True)
     assert not (workspace/'no.txt').exists() and not (workspace/'denied.txt').exists()
-    assert all(t["name"]!="edit_file" for t in requests[-1]["tools"])
+    assert all(t["name"] not in ("edit_file","powershell") for t in requests[-1]["tools"])
     assert mode(choose("full-access"))=="full-access"
     outside=root/'outside.txt'
     tool("edit_file",outside,True)
@@ -374,6 +385,53 @@ def permissions(root,env):
     c.close()
     print("PASS permissions, scoped defaults, approval, absolute and relative local paths, restart, downgrade")
 
+def powershell(root,env):
+    workspace=root/'project';workspace.mkdir()
+    c=Harness(root,env)
+    sid=c.call('session/new',dict(cwd=str(workspace)))['sessionId']
+    def mode(value):
+        c.call('session/set_config_option',dict(sessionId=sid,configId='mode',value=value))
+    def run(command,ok,asks=0,allow=False,**settings):
+        before=c.asks
+        c.prompt(sid,'ps:'+json.dumps(dict(command=command,**settings)),allow=allow)
+        result=requests[-1]['messages'][-1]['content'][0]
+        assert result['is_error'] != ok and c.asks-before==asks,result
+        return result['content']
+    try:
+        assert 'Permission denied' in run('Write-Output NEVER',False,1)
+        command="Write-Output 'magpie-approved'"
+        assert 'magpie-approved' in run(command,True,1,'always')
+        assert 'magpie-approved' in run(command,True)
+        assert 'Permission denied' in run(command+'; Write-Output changed',False,1)
+        mode('accept-edits')
+        assert 'Permission denied' in run(command,False,1)
+        mode('read-only')
+        assert 'Permission denied' in run(command,False)
+        mode('full-access')
+        output=run("if ($env:MAGPIE_API_KEY) { throw 'secret inherited' }; Write-Output $PSVersionTable.PSEdition; Write-Output $PSVersionTable.PSVersion.Major; New-Item -Path 'ran.txt' -ItemType File",True)
+        assert (workspace/'ran.txt').is_file() and '\nCore\n7\n' in output.replace('\r\n','\n'),output
+        assert 'exit code: 7' in run('exit 7',False)
+        assert '[output truncated]' in run("Write-Output ('a' * 19000)",True)
+        assert 'timed out' in run('Start-Sleep -Seconds 5',False,timeout=1)
+        import base64
+        script="Set-Content child-started.txt ok; Start-Sleep -Seconds 4; Set-Content child-survived.txt bad"
+        encoded=base64.b64encode(script.encode('utf-16le')).decode('ascii')
+        launch=f"$null=Start-Process (Join-Path $PSHOME 'pwsh.exe') -WindowStyle Hidden -ArgumentList '-NoProfile','-EncodedCommand','{encoded}'; Start-Sleep -Seconds 20"
+        c.send(dict(id=900,method='session/prompt',params=dict(sessionId=sid,prompt=[dict(type='text',text='ps:'+json.dumps(dict(command=launch)))])))
+        deadline=time.monotonic()+8
+        while time.monotonic()<deadline and not (workspace/'child-started.txt').exists():time.sleep(.05)
+        assert (workspace/'child-started.txt').exists()
+        c.send(dict(method='session/cancel',params=dict(sessionId=sid)))
+        while True:
+            response=c.out.get(timeout=6)
+            if response.get('id')==900:break
+        assert response['result']['stopReason']=='cancelled'
+        time.sleep(4.2)
+        assert not (workspace/'child-survived.txt').exists()
+    finally:
+        c.close()
+    print('PASS PowerShell permissions, same-command grant, runtime, cwd, exit code, output bound, timeout and descendant cancellation')
+
 def test(root,env):
     a=root/'a';b=root/'b';a.mkdir();b.mkdir()
     c=Harness(root,env)
@@ -386,11 +444,15 @@ def test(root,env):
     assert c.text().count("Cargo")==1
     c.prompt(s,"project one")
     assert c.text()=="pong" and "Cargo" in requests[-1]["system"]
+    sample=next(e["_meta"]["arco.dev/outputSpeed"] for e in c.events if e["sessionUpdate"]=="usage_update")
+    assert sample["tokens"]==2 and sample["basis"]=="counterWindow" and sample["elapsedMicros"]>0
     c.call("session/prompt",dict(sessionId=s,prompt=[{"type":"text","text":"中文历史测试"},{"type":"image","mimeType":"image/png","data":"aGVsbG8="}]))
     assert requests[-1]["messages"][-1]["content"][1]["source"]["media_type"]=="image/png"
     c.prompt(s,"/history 中文历史");assert "No matches" not in c.text()
     x=new(b);c.prompt(x,"project two")
     assert "Cargo" not in json.dumps(requests[-1])
+    sample=next(e["_meta"]["arco.dev/outputSpeed"] for e in c.events if e["sessionUpdate"]=="usage_update")
+    assert sample["tokens"]==3 and sample["basis"]=="turnAverage" and sample["elapsedMicros"]>0
     c.call("session/load",dict(sessionId=s,cwd=str(b)),fail=True)
     c.call("session/set_config_option",dict(sessionId=s,configId="effort",value="max"))
     c.prompt(s,"deny")
@@ -399,6 +461,7 @@ def test(root,env):
     c.prompt(s,"create",allow=True);assert (a/'create.txt').read_text()=="abc"
     c.prompt(s,"edit",allow=True);assert (a/'create.txt').read_text()=="done"
     c.prompt(s,"partial",fail=True)
+    assert not any("arco.dev/outputSpeed" in e.get("_meta",{}) for e in c.events)
     before=len(requests);c.prompt(s,"limit",fail=True);assert len(requests)==before+1
     c.prompt(s,"/compact");assert "Checkpoint saved" in c.text()
     c.prompt(s,"resume")
@@ -491,6 +554,8 @@ if __name__=="__main__":
                 recovery(root,env,server)
             elif '--permissions' in sys.argv:
                 permissions(root,env)
+            elif '--powershell' in sys.argv:
+                powershell(root,env)
             else:
                 test(root,env)
             server.shutdown()

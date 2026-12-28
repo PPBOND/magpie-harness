@@ -277,10 +277,17 @@ pub async fn receive(
             blocks.push(json!({"type":"tool_use","id":c.id,"name":c.name,"input":input}));
         }
         return Ok(Reply {
+            output_tokens: usage[if responses {
+                "output_tokens"
+            } else {
+                "completion_tokens"
+            }]
+            .as_u64(),
             usage,
             blocks,
             reason: reason.into(),
             tokens,
+            output_speed: None,
         });
     }
     bail!("Gateway stream ended without completion")

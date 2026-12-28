@@ -15,13 +15,20 @@ pub fn definitions(mode: &str) -> V {
     {"name":"read_file","description":"Read a UTF-8 project file (up to 1 MiB). Optional start is a 1-based line.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"start":{"type":"integer","minimum":1}},"required":["path"]}},
     {"name":"edit_file","description":"Replace one unique exact occurrence of old_text with new_text. Empty old_text creates a new file only.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["path","old_text","new_text"]}}
     ]);
+    let definitions = tools.as_array_mut().unwrap();
     if mode == "read-only" {
-        tools.as_array_mut().unwrap().pop();
-    } else if mode == "full-access" {
-        for tool in tools.as_array_mut().unwrap() {
-            tool["input_schema"]["properties"]["path"]["description"] = json!(
-                "Local absolute path or path relative to the workspace, including other directories."
-            );
+        definitions.pop();
+    } else {
+        if mode == "full-access" {
+            for tool in &mut *definitions {
+                tool["input_schema"]["properties"]["path"]["description"] = json!(
+                    "Local absolute path or path relative to the workspace, including other directories."
+                );
+            }
+        }
+        if cfg!(windows) {
+            definitions.push(json!({"name":"powershell","description":"Run a PowerShell 7 command from the project folder and return its exit status and output.",
+                "input_schema":{"type":"object","properties":{"command":{"type":"string","maxLength":10000},"timeout":{"type":"integer","minimum":1,"maximum":1800,"description":"Seconds before stopping the command. Defaults to 300."}},"required":["command"]}}));
         }
     }
     tools
@@ -251,19 +258,18 @@ fn perform(s: &Session, name: &str, input: &V) -> Result<String> {
     }
 }
 
-/// Whether the user lets this call run. `session` also offers to allow the tool from now on.
-async fn ask(app: &App, s: &Session, tool: &V, session: bool) -> Result<Grant> {
+async fn ask(app: &App, s: &Session, tool: &V, lasting: &str) -> Result<Grant> {
     let request = Uuid::new_v4().to_string();
     let (tx, rx) = oneshot::channel();
     app.approvals
         .lock()
         .unwrap()
         .insert(request.clone(), (s.id.clone(), tx));
-    let mut options = vec![json!({"optionId":"allow","name":"Allow once","kind":"allow_once"})];
-    if session {
-        options.push(json!({"optionId":"always","name":"Always allow this tool in this session","kind":"allow_always"}));
-    }
-    options.push(json!({"optionId":"deny","name":"Deny","kind":"reject_once"}));
+    let options = json!([
+        {"optionId":"allow","name":"Allow once","kind":"allow_once"},
+        {"optionId":"always","name":lasting,"kind":"allow_always"},
+        {"optionId":"deny","name":"Deny","kind":"reject_once"}
+    ]);
     send(
         json!({"jsonrpc":"2.0","id":request,"method":"session/request_permission","params":{
   "sessionId":s.id,"toolCall":tool,"options":options}}),
@@ -275,50 +281,76 @@ pub async fn run(app: &App, s: &Session, n: i64, block: &V, set: &mcp::Toolset) 
     let name = block["name"].as_str().context("Tool name missing")?;
     let input = &block["input"];
     let external = set.get(name);
-    let title = match external {
-        Some(tool) => tool.title.clone(),
-        None => format!("{} · {}", name, input["path"].as_str().unwrap_or("")),
+    let title = match (external, name) {
+        (Some(tool), _) => tool.title.clone(),
+        (None, "powershell") => "PowerShell 7".into(),
+        (None, _) => format!("{} · {}", name, input["path"].as_str().unwrap_or("")),
     };
     let kind = match (external, name) {
         (Some(tool), _) if tool.read_only => "read",
         (Some(_), _) => "other",
         (None, "edit_file") => "edit",
+        (None, "powershell") => "execute",
         _ => "read",
     };
     let mut tool_call =
         json!({"toolCallId":call,"title":title,"kind":kind,"status":"pending","rawInput":input});
-    if name == "edit_file" || external.is_some() {
+    if name == "powershell" {
+        tool_call["content"] =
+            json!([{"type":"content","content":{"type":"text","text":input["command"]}}]);
+    } else if name == "edit_file" || external.is_some() {
         tool_call["content"] = json!([{"type":"content","content":{"type":"text","text":serde_json::to_string_pretty(input)?}}]);
     }
     let mut event = tool_call.clone();
     event["sessionUpdate"] = json!("tool_call");
     update(&s.id, event)?;
-    let allowed = match (external, s.mode.as_str(), name) {
-        (Some(_), "full-access", _) => true,
-        // Whether a tool only reads is the server's word, so the user is asked all the same.
-        (Some(tool), mode, _) if mode == "auto" || (mode == "read-only" && tool.read_only) => {
-            let known = app
-                .granted
-                .lock()
-                .unwrap()
-                .get(&s.id)
-                .is_some_and(|tools| tools.contains(name));
-            known
-                || match ask(app, s, &tool_call, true).await? {
-                    Grant::Always => {
-                        let mut granted = app.granted.lock().unwrap();
-                        granted.entry(s.id.clone()).or_default().insert(name.into());
-                        true
-                    }
-                    grant => grant == Grant::Once,
-                }
+    let permission = match (external, s.mode.as_str(), name) {
+        (Some(_), "auto" | "accept-edits", _) => {
+            Some((name.to_owned(), "Allow this tool for this session"))
         }
-        (None, "read-only" | "auto" | "full-access", "read_file" | "list_files") => true,
-        (None, "full-access", "edit_file") => true,
-        (None, "auto", "edit_file") => ask(app, s, &tool_call, false).await? == Grant::Once,
-        _ => false,
+        // Read-only MCP annotations are supplied by the server, so the user still decides.
+        (Some(tool), "read-only", _) if tool.read_only => {
+            Some((name.to_owned(), "Allow this tool for this session"))
+        }
+        (None, "auto", "edit_file") => {
+            Some((name.to_owned(), "Allow workspace edits for this session"))
+        }
+        (None, "auto" | "accept-edits", "powershell") if cfg!(windows) => {
+            input["command"].as_str().map(|text| {
+                (
+                    format!("powershell:{text}"),
+                    "Allow this command for this session",
+                )
+            })
+        }
+        _ => None,
     };
-    let result = if allowed {
+    let grant = if let Some((key, lasting)) = &permission {
+        let known = app
+            .granted
+            .lock()
+            .unwrap()
+            .get(&s.id)
+            .is_some_and(|tools| tools.contains(key));
+        if known {
+            Grant::Once
+        } else {
+            ask(app, s, &tool_call, lasting).await?
+        }
+    } else {
+        match (external, s.mode.as_str(), name) {
+            (Some(_), "full-access", _)
+            | (
+                None,
+                "read-only" | "auto" | "accept-edits" | "full-access",
+                "read_file" | "list_files",
+            )
+            | (None, "accept-edits" | "full-access", "edit_file") => Grant::Once,
+            (None, "full-access", "powershell") if cfg!(windows) => Grant::Once,
+            _ => Grant::Deny,
+        }
+    };
+    let result = if grant != Grant::Deny {
         tokio::task::yield_now().await;
         // Mode changes take store before busy. Linearize admission with them,
         // but never hold either lock during filesystem work.
@@ -336,6 +368,16 @@ pub async fn run(app: &App, s: &Session, n: i64, block: &V, set: &mcp::Toolset) 
                 rusqlite::params![n, title, s.id, s.mode],
             )?;
             ensure!(admitted == 1, "Tool permission changed before execution");
+            if grant == Grant::Always
+                && let Some((key, _)) = permission
+            {
+                app.granted
+                    .lock()
+                    .unwrap()
+                    .entry(s.id.clone())
+                    .or_default()
+                    .insert(key);
+            }
             db.db.last_insert_rowid()
         };
         let res = match external {
@@ -344,6 +386,7 @@ pub async fn run(app: &App, s: &Session, n: i64, block: &V, set: &mcp::Toolset) 
                 Ok((text, true)) => Err(anyhow::anyhow!(text)),
                 Err(error) => Err(error.context("MCP call failed")),
             },
+            None if name == "powershell" => crate::terminal::run(&s.cwd, input).await,
             None => perform(s, name, input),
         };
         let db = app.store.lock().unwrap();

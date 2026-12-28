@@ -3,6 +3,7 @@ mod mcp;
 mod models;
 mod openai;
 mod store;
+mod terminal;
 mod tools;
 mod turn;
 mod wire;
@@ -56,7 +57,7 @@ struct App {
     approvals: Approvals,
     /// The MCP servers of each attached session that has any.
     mcp: Mutex<HashMap<String, Arc<mcp::Servers>>>,
-    /// MCP tools the user always allows, by session.
+    /// Tools and exact commands the user always allows, by attached session.
     granted: Mutex<HashMap<String, HashSet<String>>>,
 }
 impl App {
@@ -109,9 +110,10 @@ fn options(app: &App, model: &str, effort: &str, mode: &str) -> V {
     }
     v.push(json!({"id":"mode","name":"Permissions","category":"mode","type":"select","currentValue":mode,
         "options":[
-            {"value":"read-only","name":"Read Only","description":"Read workspace files. No file edits. MCP tools only if marked read-only, after asking."},
-            {"value":"auto","name":"Auto","description":"Read workspace files. Ask before each edit and MCP tool."},
-            {"value":"full-access","name":"Full Access","description":"Read and edit local files outside the workspace and run MCP tools without asking, as the current OS user."}
+            {"value":"read-only","name":"Read Only","description":"Read workspace files. MCP tools must declare read-only access and get approval."},
+            {"value":"auto","name":"Ask every time","description":"Read workspace files. Ask before edits, PowerShell commands and MCP tools."},
+            {"value":"accept-edits","name":"Accept edits","description":"Read and edit workspace files. Ask before PowerShell commands and MCP tools."},
+            {"value":"full-access","name":"Full Access","description":"Run PowerShell commands and MCP tools without asking, as the current OS user. File tools may access other directories."}
         ]}));
     json!({"configOptions":v})
 }
@@ -195,7 +197,7 @@ fn command(
             };
             let val = v.as_str().context("Value must be text")?;
             match k {
-                "mode" if matches!(val, "read-only" | "auto" | "full-access") => db.db.execute(
+                "mode" if matches!(val, "read-only" | "auto" | "accept-edits" | "full-access") => db.db.execute(
                     "INSERT INTO permissions(sid,mode) VALUES(?1,?2) ON CONFLICT(sid) DO UPDATE SET mode=excluded.mode",
                     [id, val],
                 )?,
@@ -207,12 +209,12 @@ fn command(
                     .execute("UPDATE sessions SET effort=?1 WHERE id=?2", [val, id])?,
                 _ => bail!("Invalid option"),
             };
-            if running
-                && s.mode != val
-                && let Some(active) = app.busy.lock().unwrap().get_mut(id)
-            {
-                // A changed grant must never apply to already queued tool requests.
-                active.stop();
+            if k == "mode" && s.mode != val {
+                app.granted.lock().unwrap().remove(id);
+                if running && let Some(active) = app.busy.lock().unwrap().get_mut(id) {
+                    // A changed grant must never apply to already queued tool requests.
+                    active.stop();
+                }
             }
             let s = db.get(id)?;
             Ok(options(app, &s.model, &s.effort, &s.mode))

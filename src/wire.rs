@@ -7,8 +7,8 @@ use anthropic::{
 };
 use anyhow::{Context, Result, ensure};
 use http::Request;
-use serde_json::Value as V;
-use std::time::Duration;
+use serde_json::{Value as V, json};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 pub struct Gateway {
@@ -190,6 +190,14 @@ pub struct Reply {
     pub reason: String,
     pub tokens: u64,
     pub usage: V,
+    pub output_tokens: Option<u64>,
+    pub output_speed: Option<V>,
+}
+
+pub fn output_speed(tokens: u64, elapsed: Duration, basis: &str) -> Option<V> {
+    let micros = u64::try_from(elapsed.as_micros()).ok()?;
+    (tokens > 0 && micros > 0)
+        .then(|| json!({"tokens":tokens,"elapsedMicros":micros,"basis":basis}))
 }
 pub async fn stream(
     client: &Client,
@@ -242,6 +250,10 @@ pub async fn stream(
     let mut tokens = 0;
     let mut usage = V::Null;
     let mut started = false;
+    let mut output_start = None;
+    let mut output_end = None;
+    let mut output_tokens = None;
+    let mut output_valid = true;
     while let Some(mut e) = events
         .try_next()
         .await
@@ -253,6 +265,9 @@ pub async fn stream(
                 ensure!(!started, "Duplicate message start");
                 started = true;
                 let u = &e["message"]["usage"];
+                output_start = u["output_tokens"]
+                    .as_u64()
+                    .map(|tokens| (tokens, Instant::now()));
                 if std::env::var_os("MAGPIE_TIMINGS").is_some() {
                     eprintln!(
                         "magpie cache_read={} cache_write={}",
@@ -337,6 +352,18 @@ pub async fn stream(
                     reason = Some(v.to_string())
                 }
                 if let Some(n) = e["usage"]["output_tokens"].as_u64() {
+                    if started {
+                        if let Some(previous) =
+                            output_tokens.or(output_start.map(|(tokens, _)| tokens))
+                        {
+                            if n < previous {
+                                output_valid = false;
+                            } else if n > previous {
+                                output_end = Some((n, Instant::now()));
+                            }
+                        }
+                        output_tokens = Some(n);
+                    }
                     tokens = tokens.saturating_add(n);
                     usage["output_tokens"] = V::from(n);
                 }
@@ -354,6 +381,13 @@ pub async fn stream(
                     blocks,
                     reason: reason.context("Missing stop reason")?,
                     tokens,
+                    output_tokens: output_tokens.filter(|_| output_valid),
+                    output_speed: output_start
+                        .filter(|_| output_valid)
+                        .zip(output_end)
+                        .and_then(|((initial, started_at), (last, ended_at))| {
+                            output_speed(last - initial, ended_at - started_at, "counterWindow")
+                        }),
                 });
             }
             "error" => anyhow::bail!("Magpie rejected the stream"),

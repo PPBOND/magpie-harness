@@ -41,7 +41,7 @@ pub fn project(s: &str) -> Result<String> {
 impl Store {
     pub fn open(root: &Path) -> Result<Self> {
         fs::create_dir_all(root)?;
-        let db = Connection::open(root.join("history.sqlite3"))?;
+        let mut db = Connection::open(root.join("history.sqlite3"))?;
         db.busy_timeout(Duration::from_secs(4))?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;
  CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,cwd TEXT NOT NULL,model TEXT NOT NULL,effort TEXT NOT NULL,title TEXT,updated TEXT NOT NULL);
@@ -62,6 +62,18 @@ impl Store {
  CREATE TABLE IF NOT EXISTS summary_drafts(sid TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,consumed INTEGER NOT NULL,digest BLOB NOT NULL,body TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS actions(id INTEGER PRIMARY KEY,turn INTEGER REFERENCES turns(n) ON DELETE CASCADE,name TEXT NOT NULL,state TEXT NOT NULL);
  CREATE INDEX IF NOT EXISTS by_turn ON actions(turn);")?;
+        let schema = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if schema.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))? == 0 {
+            schema.execute_batch(
+                "CREATE TABLE permissions_v2(sid TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+                    mode TEXT NOT NULL CHECK(mode IN ('read-only','auto','accept-edits','full-access')));
+                 INSERT INTO permissions_v2 SELECT sid, mode FROM permissions;
+                 DROP TABLE permissions;
+                 ALTER TABLE permissions_v2 RENAME TO permissions;
+                 PRAGMA user_version=1;",
+            )?;
+        }
+        schema.commit()?;
         Ok(Self {
             db,
             root: root.into(),

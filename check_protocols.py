@@ -28,7 +28,7 @@ class Server(BaseHTTPRequestHandler):
                 assert body['input'][-1]['type']=='function_call_output' and body['input'][-1]['call_id']=='tool-1'
                 send(dict(type="response.output_text.delta",delta="pong"))
                 output=[dict(type="message",content=[dict(type="output_text",text="pong")])]
-            send(dict(type='response.completed',response=dict(status='completed',output=output,usage=dict(total_tokens=18))))
+            send(dict(type='response.completed',response=dict(status='completed',output=output,usage=dict(total_tokens=18,output_tokens=4))))
         else:
             assert body['tools'][0]['function']['name']=='list_files'
             def chat(delta,stop=None):
@@ -64,6 +64,12 @@ def test(endpoint,protocol):
             c.prompt(sid,"list")
             assert c.text()=='pong' and server.calls==2 and not c.asks
             assert [e['used'] for e in c.events if e['sessionUpdate']=='usage_update']==[18 if endpoint.endswith('responses') else 1007]*(1 if server.tail_error else 2)
+            speeds=[e['_meta']['arco.dev/outputSpeed'] for e in c.events if 'arco.dev/outputSpeed' in e.get('_meta',{})]
+            if server.tail_error:
+                assert not speeds
+            else:
+                assert len(speeds)==1 and speeds[0]['basis']=='turnAverage'
+                assert speeds[0]['tokens']==(8 if endpoint.endswith('responses') else 14) and speeds[0]['elapsedMicros']>0
             c.prompt(sid,"truncated",fail=True)
             assert server.calls==3
         finally:

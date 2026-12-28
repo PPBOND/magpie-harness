@@ -32,10 +32,19 @@ const CALL: Duration = Duration::from_secs(600);
 const MAX_SERVERS: usize = 64;
 const MAX_RESULT: usize = 100_000;
 const MAX_TEXT: usize = 8_000;
-/// OpenAI endpoints reject a request with more than 128 tools, three of which are built in.
-const MAX_OPENAI: usize = 125;
+/// OpenAI endpoints reject a request with more than 128 tools. Reserve room for the four built-ins.
+const MAX_OPENAI: usize = 124;
 /// Settings of this process, the gateway key among them, that a server has no business with.
 const PRIVATE: [&str; 2] = ["MAGPIE_", "ARCO_MAGPIE_"];
+
+pub fn strip_private_env(child: &mut tokio::process::Command) {
+    for (name, _) in std::env::vars_os() {
+        let upper = name.to_string_lossy().to_ascii_uppercase();
+        if PRIVATE.iter().any(|prefix| upper.starts_with(prefix)) {
+            child.env_remove(name);
+        }
+    }
+}
 
 type Client = RunningService<RoleClient, Handler>;
 
@@ -223,12 +232,7 @@ impl Spec {
                     .with_context(|| format!("Program not found: {command}"))?;
                 let mut child = tokio::process::Command::new(program);
                 child.args(args).current_dir(cwd);
-                for (name, _) in std::env::vars_os() {
-                    let upper = name.to_string_lossy().to_ascii_uppercase();
-                    if PRIVATE.iter().any(|prefix| upper.starts_with(prefix)) {
-                        child.env_remove(name);
-                    }
-                }
+                strip_private_env(&mut child);
                 child.envs(env.iter().map(|(k, v)| (k, v)));
                 let mut child =
                     rmcp::transport::child_process::process_wrap::tokio::CommandWrap::from(child);

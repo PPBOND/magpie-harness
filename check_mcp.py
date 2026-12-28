@@ -123,7 +123,8 @@ def run(root,env):
         return result["content"]
     c.prompt(sid,"hello")
     assert any(e["sessionUpdate"]=="available_commands_update" for e in c.events)
-    assert names()[3:]==["mcp__local__look","mcp__local__change_it","mcp__local__wait","mcp__local__fail","mcp__local__grow","mcp__remote__look","mcp__remote__change_it"],names()
+    builtins=['list_files','read_file','edit_file','powershell']
+    assert names()==builtins+["mcp__local__look","mcp__local__change_it","mcp__local__wait","mcp__local__fail","mcp__local__grow","mcp__remote__look","mcp__remote__change_it"],names()
     assert "guide of local" in requests[-1]["system"] and "guide of remote" in requests[-1]["system"]
     assert "anyOf" not in requests[-1]["tools"][3]["input_schema"]
     start=lines()[0].split(" ",4)
@@ -169,7 +170,7 @@ def run(root,env):
     # Permission given in an earlier attachment does not carry over.
     mode("auto");use("mcp__local__look")
     second=pid();c.call("session/load",dict(sessionId=sid,cwd=str(work)));until(lambda:not alive(second))
-    c.prompt(sid,"none");assert len(names())==3
+    c.prompt(sid,"none");assert names()==builtins
     c.call("session/new",dict(cwd=str(work),mcpServers=[dict(name="x")]),fail=True)
     print("PASS unavailable servers, hidden credentials, replaced servers")
 

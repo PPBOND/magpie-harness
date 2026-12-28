@@ -477,6 +477,7 @@ async fn work(
     answer: &mut Vec<V>,
     usage: &mut u64,
 ) -> Result<&'static str> {
+    let turn_started = std::time::Instant::now();
     let one = input["content"].as_array().is_some_and(|a| a.len() == 1);
     if one && let Some(note) = local(&app.store.lock().unwrap(), s, prompt)? {
         text(&s.id, &note)?;
@@ -634,18 +635,31 @@ async fn work(
         buf = crate::openai::encode(app.gw.path, &buf)?;
     }
     let started = std::time::Instant::now();
+    let mut turn_output = Some(0u64);
     for step in 0..24 {
         buf.extend_from_slice(b"]}");
         let frozen = bytes::Bytes::from(buf);
         let reply =
             wire::stream(&client, app.gw.path, frozen.clone(), |txt| text(&s.id, txt)).await?;
         record_usage(app, s, &reply, step == 0);
-        if reply.tokens > 0 {
-            *usage = reply.tokens;
-            update(
-                &s.id,
-                json!({"sessionUpdate":"usage_update","size":window,"used":reply.tokens}),
-            )?;
+        turn_output = turn_output
+            .zip(reply.output_tokens)
+            .and_then(|(total, n)| total.checked_add(n));
+        let speed = reply.output_speed.or_else(|| {
+            if !matches!(reply.reason.as_str(), "end_turn" | "stop_sequence") {
+                return None;
+            }
+            wire::output_speed(turn_output?, turn_started.elapsed(), "turnAverage")
+        });
+        if reply.tokens > 0 || speed.is_some() {
+            if reply.tokens > 0 {
+                *usage = reply.tokens;
+            }
+            let mut usage = json!({"sessionUpdate":"usage_update","size":window,"used":*usage});
+            if let Some(speed) = speed {
+                usage["_meta"] = json!({"arco.dev/outputSpeed":speed});
+            }
+            update(&s.id, usage)?;
         }
         let results:Vec<_>=reply.blocks.iter().filter(|b|b["type"]=="tool_use")
             .map(|b|json!({"type":"tool_result","tool_use_id":b["id"],"is_error":true,"content":"Not executed: turn interrupted."})).collect();
