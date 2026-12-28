@@ -1,0 +1,113 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "arco-magpie",
+  "displayName": "Magpie",
+  "version": "0.1.0",
+  "description": "Adds Magpie as an agent: the Arco Magpie harness, installed on this computer, talking to your own Magpie gateway.",
+  "homepage": "https://github.com/PPBOND/magpie-harness/tree/main/kettu-plugin",
+  "repository": "https://github.com/PPBOND/magpie-harness",
+  "locales": {
+    "zh-CN": {
+      "title": "Magpie",
+      "description": "把 Magpie 添加为智能体：使用本机安装的 Arco Magpie harness，连接你自己的 Magpie 网关。"
+    }
+  },
+  "extensions": {
+    "sh.kettu": {
+      "format": 1,
+      "kettu": ">=0.1.112-0",
+      "script": "./sh.kettu/main.js",
+      "api": 1,
+      "permissions": [
+        "agents.register",
+        "background"
+      ],
+      "background": {
+        "start": true
+      },
+      "settings": [
+        {
+          "key": "program",
+          "type": "file",
+          "required": true,
+          "title": {
+            "en": "Program",
+            "zh-CN": "程序"
+          },
+          "description": {
+            "en": "arco-magpie.exe, version 0.6.0 or later. Its installer puts it in %LOCALAPPDATA%\\Programs\\ArcoMagpie.",
+            "zh-CN": "arco-magpie.exe，0.6.0 或更高版本。安装脚本默认放在 %LOCALAPPDATA%\\Programs\\ArcoMagpie。"
+          }
+        },
+        {
+          "key": "gateway",
+          "type": "url",
+          "required": true,
+          "title": {
+            "en": "Gateway address",
+            "zh-CN": "网关地址"
+          },
+          "description": {
+            "en": "HTTPS, or HTTP on this computer. Each address keeps sessions of its own.",
+            "zh-CN": "使用 HTTPS，本机地址可用 HTTP。每个地址各自保存会话。"
+          }
+        },
+        {
+          "key": "apiKey",
+          "type": "secret",
+          "required": true,
+          "title": {
+            "en": "Gateway API key",
+            "zh-CN": "网关 API 密钥"
+          },
+          "description": {
+            "en": "A key for calling models, not the one for the gateway's web console.",
+            "zh-CN": "用于调用模型的密钥，不要填 Web 管理密钥。"
+          }
+        },
+        {
+          "key": "protocol",
+          "type": "select",
+          "title": {
+            "en": "Protocol",
+            "zh-CN": "协议"
+          },
+          "default": "auto",
+          "options": [
+            {
+              "value": "auto",
+              "title": {
+                "en": "By the address",
+                "zh-CN": "按地址识别"
+              }
+            },
+            {
+              "value": "anthropic-messages",
+              "title": "Anthropic Messages"
+            },
+            {
+              "value": "openai-responses",
+              "title": "OpenAI Responses"
+            },
+            {
+              "value": "openai-completions",
+              "title": "OpenAI Chat Completions"
+            }
+          ]
+        },
+        {
+          "key": "models",
+          "type": "string",
+          "title": {
+            "en": "Models",
+            "zh-CN": "模型"
+          },
+          "description": {
+            "en": "Model ids separated by commas, the default one first. Empty takes the gateway's list.",
+            "zh-CN": "用逗号分隔的模型 ID，第一个为默认。留空则使用网关提供的列表。"
+          }
+        }
+      ]
+    }
+  }
+}
