@@ -2,7 +2,7 @@
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "arco-magpie",
   "displayName": "Magpie",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Adds Magpie as an agent. PowerShell 7 finds Arco Magpie on Windows or installs the verified release from PPBOND/magpie-harness on GitHub.",
   "homepage": "https://github.com/PPBOND/magpie-harness/tree/main/kettu-plugin",
   "repository": "https://github.com/PPBOND/magpie-harness",

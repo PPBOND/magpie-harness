@@ -10,6 +10,8 @@
 
 自动安装需要 PowerShell 7（`pwsh.exe`）。插件先检查 `%LOCALAPPDATA%\Programs\ArcoMagpie\arco-magpie.exe`，再检查 PATH。插件内置 v0.6.0 和 v0.6.1 官方程序的 SHA-256，可以离线识别这两个版本。其他版本需要与 GitHub 最新稳定版的摘要一致。缺少程序时，插件从 [GitHub Releases](https://github.com/PPBOND/magpie-harness/releases/latest) 下载 Windows x64 程序，核对文件大小和 SHA-256 后安装到默认目录。
 
+如果 Kettu 无法识别 Microsoft Store 的 PowerShell 7 执行别名，插件会尝试用 PATH 中的 Node.js 启动商店版 PowerShell 7。没有 Node.js 时也可以手动选择程序。
+
 插件不会自动覆盖已有程序。若默认目录的文件无法验证，或你使用的是自编译版本，请在「自定义程序」中选择可信的 `arco-magpie.exe`。手动选择优先，跳过自动查找和下载。卸载插件不会删除 Arco 共用的程序或历史。
 
 ## 权限与数据

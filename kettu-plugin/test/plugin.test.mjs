@@ -96,6 +96,22 @@ test('missing settings, invalid responses and failed downloads cannot register a
   }
 })
 
+test('Store alias fallback forwards the same fixed arguments only on lookup failure', async () => {
+  const plugin = load({program: ''}, {processRun: ({command}) => {
+    if (command === 'pwsh.exe') throw new Error('There is no program pwsh.exe: name one that a terminal finds')
+    return {stdout: PROGRAM}
+  }})
+  const denied = load({program: ''}, {processRun: () => {throw new Error('Permission denied')}})
+  await settle()
+  assert.equal(plugin.commands.length, 2)
+  const [primary, fallback] = plugin.commands
+  assert.equal(fallback.command, 'node.exe')
+  assert.deepEqual(fallback.args.slice(3), primary.args)
+  assert.equal(plugin.agents.get('magpie').command, PROGRAM)
+  assert.equal(denied.commands.length, 1)
+  assert.equal(denied.agents.size, 0)
+})
+
 test('a manual path selected during discovery wins', async () => {
   let done
   const plugin = load({program: ''}, {processRun: () => new Promise(resolve => {done = resolve})})

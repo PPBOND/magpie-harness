@@ -13,6 +13,7 @@ const TEXTS = {
     missing: 'The program was not found',
     setup: 'Finding Magpie or installing it from GitHub…',
     failed: 'Check PowerShell 7 and GitHub access, or select the program.',
+    noShell: 'PowerShell 7 not found. Store installs also need Node.js. You can select the program instead.',
     unverified: 'Could not verify Magpie. Select a trusted program.',
   },
   zh: {
@@ -20,6 +21,7 @@ const TEXTS = {
     missing: '找不到指定的程序',
     setup: '正在查找 Magpie，缺失时从 GitHub 安装…',
     failed: '自动安装失败，请检查 PowerShell 7 和 GitHub 连接，或手动选择程序。',
+    noShell: '未找到 PowerShell 7。商店版还需要 Node.js，也可直接选择程序。',
     unverified: '无法验证 Magpie，未替换程序。请手动选择可信程序。',
   },
 }
@@ -87,6 +89,32 @@ try {
 }
 `
 
+// A Microsoft Store execution alias can launch even when stat() returns EACCES.
+// Node passes the same arguments to PowerShell 7 without a command shell.
+const STORE_LAUNCH = String.raw`
+const path = require('node:path')
+const exe = path.join(process.env.LOCALAPPDATA, 'Microsoft', 'WindowsApps',
+  'Microsoft.PowerShell_8wekyb3d8bbwe', 'pwsh.exe')
+const result = require('node:child_process').spawnSync(exe, process.argv.slice(1),
+  { stdio: 'inherit', windowsHide: true })
+process.exitCode = result.status ?? 10
+`
+
+async function setup() {
+  const args = ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', SETUP]
+  const timeoutMs = 120000
+  try {
+    return await kettu.call('process.run', { command: 'pwsh.exe', args, timeoutMs })
+  } catch (error) {
+    if (!/no program pwsh\.exe|ENOENT/i.test(String(error))) return null
+    return kettu.call('process.run', {
+      command: 'node.exe',
+      args: ['-e', STORE_LAUNCH, '--', ...args],
+      timeoutMs,
+    }).catch(() => null)
+  }
+}
+
 /** @param {number} revision */
 async function register(revision) {
   /** @param {string} key */
@@ -111,17 +139,15 @@ async function register(revision) {
   let command = program
   if (!command) {
     await kettu.call('status.set', say.setup)
-    const result = await kettu.call('process.run', {
-      command: 'pwsh.exe',
-      args: ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', SETUP],
-      timeoutMs: 120000,
-    }).catch(() => null)
+    const result = await setup()
     // Settings can change while the download is in flight.
     if (revision !== current) return
     const path = result?.stdout.trim() || ''
     if (!result || result.timedOut || result.exitCode !== 0 || !/^[a-z]:\\[^\r\n]+\\arco-magpie\.exe$/i.test(path)) {
       await kettu.call('agents.unregister', AGENT)
-      await kettu.call('status.set', result && [11, 12].includes(result.exitCode ?? 0) ? say.unverified : say.failed)
+      const code = result?.exitCode
+      const message = !result || code === 10 ? say.noShell : code === 11 || code === 12 ? say.unverified : say.failed
+      await kettu.call('status.set', message)
       return
     }
     command = path
