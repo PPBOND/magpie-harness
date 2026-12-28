@@ -172,9 +172,13 @@ fn plain(blocks: &[V]) -> String {
 }
 fn request(app: &App, s: &Session, system: &str, messages: Vec<V>, summary: bool) -> V {
     let opus = s.model.contains("opus-5-6");
+    let info = app.models.iter().find(|m| m.id == s.model);
     let limit = app
         .output_limit
         .unwrap_or(if opus { 128000 } else { 16384 });
+    let limit = info
+        .and_then(|m| m.limit)
+        .map_or(limit, |max| app.output_limit.unwrap_or(max).min(max));
     let tokens = if summary { limit.min(32768) } else { limit };
     let mut obj = json!({"model":s.model,"max_tokens":tokens,"stream":true});
     if !system.is_empty() {
@@ -183,9 +187,11 @@ fn request(app: &App, s: &Session, system: &str, messages: Vec<V>, summary: bool
     if !summary {
         obj["tools"] = tools::definitions(&s.mode)
     }
-    if opus {
+    if let Some(info) = info
+        && !info.levels.is_empty()
+    {
         obj["thinking"] = json!({"type":"adaptive"});
-        obj["output_config"] = json!({"effort":if summary{"medium"}else{&s.effort}});
+        obj["output_config"] = json!({"effort":info.effort(if summary{"medium"}else{&s.effort})});
     }
     obj["messages"] = V::Array(messages);
     obj
@@ -275,6 +281,12 @@ async fn work(
     }
     let client = app.gw.client(&s.id, app.cache.clone())?;
     let manual = one && prompt.trim() == "/compact";
+    let window = app
+        .models
+        .iter()
+        .find(|m| m.id == s.model)
+        .and_then(|m| m.window)
+        .map_or(app.window, |w| app.window.min(w));
     let (mut cut, mut prior, notes, mut turns, near_limit) = {
         let store = app.store.lock().unwrap();
         let (cut, summary) = store.checkpoint(&s.id)?;
@@ -283,7 +295,7 @@ async fn work(
             [&s.id],
             |r| r.get(0),
         )?;
-        let turns = if manual || usage >= app.window as i64 * 4 / 5 {
+        let turns = if manual || usage >= window as i64 * 4 / 5 {
             store.turns(&s.id, cut, n - 1)?
         } else {
             Vec::new()
@@ -293,13 +305,13 @@ async fn work(
             summary,
             store.notes(&s.cwd)?,
             turns,
-            usage >= app.window as i64 * 9 / 10,
+            usage >= window as i64 * 9 / 10,
         )
     };
     // Retain three recent turns while there is headroom. Reduce to two near
     // the context limit, or one if an older turn alone consumes the budget.
     let recent = if near_limit { 2 } else { 3 };
-    let budget = (app.window / 4).min(20_000) as usize * 3;
+    let budget = (window / 4).min(20_000) as usize * 3;
     let mut keep = 0;
     let mut room = budget;
     for (_, messages) in turns.iter().rev().take(recent) {
@@ -387,7 +399,7 @@ async fn work(
         if reply.tokens > 0 {
             update(
                 &s.id,
-                json!({"sessionUpdate":"usage_update","size":app.window,"used":reply.tokens}),
+                json!({"sessionUpdate":"usage_update","size":window,"used":reply.tokens}),
             )?;
         }
         *usage = reply.tokens;

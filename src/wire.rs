@@ -15,7 +15,7 @@ pub struct Gateway {
     pub endpoint: String,
     pub path: &'static str,
     pub key: String,
-    http: reqwest::Client,
+    pub(crate) http: reqwest::Client,
 }
 impl Gateway {
     pub fn new(endpoint: String, key: String) -> Result<Self> {

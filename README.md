@@ -7,7 +7,7 @@
 1. 如果 Arco 的「设置 → Harness」已有 Magpie，点安装图标即可。旧版可从 [Releases](https://github.com/PPBOND/magpie-harness/releases) 下载 Windows ZIP，解压后用 PowerShell 7 运行 `./setup.ps1 Install`。
 2. 仅在没有内置入口时添加自定义 Harness。名称填 Magpie，ID 填 magpie，命令填安装脚本显示的绝对路径，参数填 `acp`。
 3. 支持网关表单的 Arco 可在「设置 → 智能体 → Magpie」填写地址和网关 API 密钥，选择协议并保存。切换到另一台网关请重新输入密钥，并使用独立的数据目录。请勿使用 Web 管理密钥。旧客户端可通过环境变量设置 `MAGPIE_BASE_URL` 和 `MAGPIE_KEY_FILE`，后者指向项目外、仅本人可读的单行密钥文件，也可从外部继承 `MAGPIE_API_KEY`。
-4. 自动模式按地址的路径识别协议。仅提供根地址或 /v1 时默认使用 Messages。请求失败不会换协议重发。默认模型为 `claude/claude-opus-5-6`，如网关需要其他模型名称，请设置 MAGPIE_MODELS。插件只对 Opus 5.6 提供推理档位。
+4. 自动模式按地址路径识别协议，根地址或 /v1 默认使用 Messages。插件用调用密钥从 /v1/models 读取可用模型和推理档位，按地址和密钥分别缓存 15 分钟。重启时自动更新过期缓存。刷新失败会保留上次的模型列表，没有缓存时使用 Opus 5.6 兼容默认值。可用 `--quota` 查询网关允许此密钥读取的额度窗口，输出不包含账号名或邮箱。
 5. 在新会话输入 `/help` 做本地检查，发一条简短消息确认模型可用。支持列目录、读 UTF-8 文件、新建文件和精确替换一处文本。
 
 ## 文件权限

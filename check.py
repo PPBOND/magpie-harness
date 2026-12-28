@@ -8,6 +8,20 @@ requests=[]
 encodings=[]
 class Mock(BaseHTTPRequestHandler):
     def log_message(self,*args): pass
+    def do_GET(self):
+        if self.path=="/v1/models":
+            self.server.catalogues=getattr(self.server,"catalogues",0)+1
+            if not getattr(self.server,"models",None):
+                self.send_error(404);return
+            data=self.server.models
+        elif self.path=="/v1/magpie/quotas":
+            data=[dict(provider="claude",user="private-account",windows=[
+                dict(name="5 hours",remaining=80),dict(name="7 days",used=12)])]
+        else:
+            self.send_error(404);return
+        assert self.headers.get('authorization')=='Bearer fake-key'
+        self.send_response(200);self.end_headers()
+        self.wfile.write(json.dumps(dict(data=data)).encode())
     def do_POST(self):
         assert self.path=="/v1/messages"
         assert self.headers.get("authorization")=="Bearer fake-key"
@@ -141,6 +155,22 @@ def recovery(root,env,server):
     assert replies[rid]['stopReason']=='cancelled' and replies[rid+1]=={}
     c.close()
     print('PASS durable interrupted edit, no implicit replay, LF/CRLF, close in flight')
+
+def discovery(root,env,server):
+    server.models=[dict(id="claude/claude-"+name,reasoning_levels=["low","high","max"]) for name in ["opus-5-6","sonnet-5-6","fable-5-2","opus-5-5"]]
+    for _ in range(2):
+        c=Harness(root,env)
+        try:
+            options=c.call('session/options',{})['configOptions']
+            models=next(o for o in options if o['id']=='model')['options']
+            assert len(models)==4 and models[0]==dict(name='claude/opus 5.6',value='claude/claude-opus-5-6')
+            assert models[1]['name']=='claude/sonnet 5.6'
+            assert [v['value'] for v in next(o for o in options if o['id']=='effort')['options']]==['low','high','max']
+        finally:c.close()
+    assert server.catalogues==1
+    result=subprocess.check_output([str(exe),'--quota'],env=env,cwd=root)
+    assert b'private-account' not in result and [r['usedPercent'] for r in json.loads(result)]==[20,12]
+    print('PASS discovery, cached restart, labels, quota windows and account privacy')
 
 def permissions(root,env):
     workspace=root/'project';workspace.mkdir()
@@ -293,7 +323,9 @@ if __name__=="__main__":
             server=ThreadingHTTPServer(('127.0.0.1',0),Mock)
             threading.Thread(target=server.serve_forever,daemon=True).start()
             env.update(MAGPIE_BASE_URL='http://127.0.0.1:'+str(server.server_port),MAGPIE_API_KEY='fake-key')
-            if '--recovery' in sys.argv:
+            if '--discovery' in sys.argv:
+                discovery(root,env,server)
+            elif '--recovery' in sys.argv:
                 recovery(root,env,server)
             elif '--permissions' in sys.argv:
                 permissions(root,env)

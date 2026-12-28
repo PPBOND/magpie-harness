@@ -6,6 +6,8 @@ Use Python 3.12 for the optional integration test. `python check.py` starts an i
 
 ## Why these choices
 
+Run `python check.py --discovery` for an isolated catalogue, quota and cache check. Only an explicit MAGPIE_MODELS override suppresses discovery on a cold start with a configured key.
+
 Run `python check.py --recovery` for interrupted file edits, durable restart and replay, newline preservation and closing a live session. A new tool batch is journaled before dispatch. Each result is persisted separately until the batch is committed. An interrupted batch is context for the next prompt and cannot trigger an automatic retry.
 
 Run `python check_protocols.py` for local Chat Completions and Responses round trips with synthetic SSE, tool calls, endpoint selection and truncated responses. All protocols share the SDK transport and compression cache. Only Messages restores a dictionary from a saved transcript across processes. Chat Completions uses token usage when the gateway reports it by the finish event.

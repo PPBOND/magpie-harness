@@ -1,4 +1,5 @@
 mod delta;
+mod models;
 mod openai;
 mod store;
 mod tools;
@@ -37,7 +38,7 @@ impl Active {
 struct App {
     store: Mutex<Store>,
     gw: wire::Gateway,
-    models: Vec<String>,
+    models: Vec<models::Model>,
     effort: String,
     window: u64,
     output_limit: Option<u64>,
@@ -68,10 +69,12 @@ fn reply(id: V, answer: Result<V>) -> Result<()> {
 }
 fn options(app: &App, model: &str, effort: &str, mode: &str) -> V {
     let mut v = vec![
-        json!({"id":"model","name":"Model","category":"model","type":"select","currentValue":model,"options":app.models.iter().map(|x|json!({"value":x,"name":x})).collect::<Vec<_>>()}),
+        json!({"id":"model","name":"Model","category":"model","type":"select","currentValue":model,"options":app.models.iter().map(|x|json!({"value":x.id,"name":x.name})).collect::<Vec<_>>()}),
     ];
-    if model.contains("opus-5-6") {
-        v.push(json!({"id":"effort","name":"Reasoning","category":"thought_level","type":"select","currentValue":effort,"options":EFFORTS.map(|v|json!({"value":v,"name":v}))}))
+    if let Some(info) = app.models.iter().find(|m| m.id == model)
+        && !info.levels.is_empty()
+    {
+        v.push(json!({"id":"effort","name":"Reasoning","category":"thought_level","type":"select","currentValue":info.effort(effort),"options":info.levels.iter().map(|v|json!({"value":v,"name":v})).collect::<Vec<_>>() }))
     }
     v.push(json!({"id":"mode","name":"Permissions","category":"mode","type":"select","currentValue":mode,
         "options":[
@@ -105,7 +108,7 @@ fn command(
         "initialize" => Ok(
             json!({"protocolVersion":1,"agentInfo":{"name":"arco-magpie","title":"Magpie","version":VERSION},"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true},"sessionCapabilities":{"list":{},"resume":{},"options":{},"close":{},"delete":{}}},"authMethods":[]}),
         ),
-        "session/options" => Ok(options(app, &app.models[0], &app.effort, "auto")),
+        "session/options" => Ok(options(app, &app.models[0].id, &app.effort, "auto")),
         "session/list" => {
             let offset = p["cursor"].as_str().unwrap_or("0").parse::<i64>()?;
             ensure!((0..i64::MAX - 51).contains(&offset), "Invalid cursor");
@@ -119,7 +122,7 @@ fn command(
             );
             let path = cwd()?;
             let s = if method == "session/new" {
-                db.new_session(&path, &app.models[0], &app.effort)?
+                db.new_session(&path, &app.models[0].id, &app.effort)?
             } else {
                 let _guard = db.lease(id)?;
                 let s = db.get(id)?;
@@ -163,10 +166,10 @@ fn command(
                     "INSERT INTO permissions(sid,mode) VALUES(?1,?2) ON CONFLICT(sid) DO UPDATE SET mode=excluded.mode",
                     [id, val],
                 )?,
-                "model" if app.models.iter().any(|m| m == val) => db
+                "model" if app.models.iter().any(|m| m.id == val) => db
                     .db
                     .execute("UPDATE sessions SET model=?1 WHERE id=?2", [val, id])?,
-                "effort" if EFFORTS.contains(&val) && s.model.contains("opus-5-6") => db
+                "effort" if app.models.iter().any(|m|m.id==s.model && m.levels.iter().any(|l|l==val)) => db
                     .db
                     .execute("UPDATE sessions SET effort=?1 WHERE id=?2", [val, id])?,
                 _ => bail!("Invalid option"),
@@ -226,7 +229,7 @@ fn dispatch(app: &Arc<App>, mut req: V, attached: &mut HashMap<String, String>) 
             let guard = db.lease(sid)?;
             let s = db.get(sid)?;
             ensure!(
-                app.models.contains(&s.model),
+                app.models.iter().any(|m| m.id == s.model),
                 "Saved model unavailable. Select a configured model before sending."
             );
             ensure!(
@@ -311,12 +314,16 @@ fn main() -> Result<()> {
         );
         return Ok(());
     }
-    ensure!(args.is_empty() || args == ["acp"], "Expected acp or --help");
+    let quota = args == ["--quota"];
+    ensure!(
+        args.is_empty() || args == ["acp"] || quota,
+        "Expected acp, --quota or --help"
+    );
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(3)
         .enable_all()
         .build()?
-        .block_on(serve())
+        .block_on(serve(quota))
 }
 // A rejected oversized request normally has its envelope before the large params.
 fn envelope_id(buf: &[u8]) -> V {
@@ -337,7 +344,7 @@ fn envelope_id(buf: &[u8]) -> V {
     }
     V::Null
 }
-async fn serve() -> Result<()> {
+async fn serve(quota: bool) -> Result<()> {
     let root = home()?;
     ensure!(root.is_absolute(), "ARCO_MAGPIE_HOME must be absolute");
     let url =
@@ -355,14 +362,10 @@ async fn serve() -> Result<()> {
         "Expected a single gateway key"
     );
     let gw = wire::Gateway::new(url, key)?;
-    let models: Vec<_> = env::var("MAGPIE_MODELS")
-        .unwrap_or_else(|_| DEFAULT_MODEL.into())
-        .split(',')
-        .map(str::trim)
-        .filter(|x| !x.is_empty())
-        .map(String::from)
-        .collect();
-    ensure!(!models.is_empty(), "Empty model list");
+    if quota {
+        println!("{}", models::quota(&gw).await?);
+        return Ok(());
+    }
     let effort = env::var("MAGPIE_EFFORT").unwrap_or_else(|_| "high".into());
     ensure!(EFFORTS.contains(&effort.as_str()), "Unknown effort");
     let window = env::var("MAGPIE_CONTEXT_WINDOW")
@@ -395,6 +398,7 @@ async fn serve() -> Result<()> {
             == gw.endpoint,
         "Use a different ARCO_MAGPIE_HOME for another gateway"
     );
+    let models = models::load(&gw, &db).await?;
     let app = Arc::new(App {
         store: Mutex::new(db),
         gw,
