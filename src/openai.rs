@@ -111,6 +111,7 @@ pub async fn receive(
     let mut text = String::new();
     let mut calls = BTreeMap::<u64, Call>::new();
     let mut tokens = 0;
+    let mut usage = V::Null;
     while let Some(event) = events
         .try_next()
         .await
@@ -140,6 +141,7 @@ pub async fn receive(
                     let res = &e["response"];
                     ensure!(res["status"] == "completed", "Incomplete response");
                     tokens = res["usage"]["total_tokens"].as_u64().unwrap_or(0);
+                    usage = res["usage"].clone();
                     for (i, item) in res["output"]
                         .as_array()
                         .context("Missing response output")?
@@ -188,6 +190,7 @@ pub async fn receive(
                     .push_str(c["function"]["arguments"].as_str().unwrap_or(""));
             }
             if let Some(n) = e["usage"]["total_tokens"].as_u64() {
+                usage = e["usage"].clone();
                 tokens = n;
             }
             match choice["finish_reason"].as_str() {
@@ -215,6 +218,7 @@ pub async fn receive(
             blocks.push(json!({"type":"tool_use","id":c.id,"name":c.name,"input":input}));
         }
         return Ok(Reply {
+            usage,
             blocks,
             reason: reason.into(),
             tokens,

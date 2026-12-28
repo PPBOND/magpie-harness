@@ -33,6 +33,8 @@ Full Access 允许工具读取其他项目并将内容发送给网关，也允�
 
 ## 可选设置
 
+支持用量面板的 Arco 会传入 `ARCO_MAGPIE_USAGE_DIR`。开启后插件按会话将时间、项目目录、模型和服务端报告的 Token 计数写入本机 JSONL，不写消息、工具内容、账号或密钥。没有计数的请求不作估算，不会补记以前的请求。
+
 | 环境变量 | 用途 |
 | --- | --- |
 | MAGPIE_BASE_URL | 必填，使用 HTTPS 网关地址，可附 /v1、/v1/messages、/v1/responses 或 /v1/chat/completions。仅本机回环允许 HTTP |

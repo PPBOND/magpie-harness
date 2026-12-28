@@ -157,6 +157,7 @@ def recovery(root,env,server):
     print('PASS durable interrupted edit, no implicit replay, LF/CRLF, close in flight')
 
 def discovery(root,env,server):
+    env['ARCO_MAGPIE_USAGE_DIR']=str(root/'counts')
     server.models=[dict(id="claude/claude-"+name,reasoning_levels=["low","high","max"]) for name in ["opus-5-6","sonnet-5-6","fable-5-2","opus-5-5"]]
     for _ in range(2):
         c=Harness(root,env)
@@ -165,6 +166,12 @@ def discovery(root,env,server):
             models=next(o for o in options if o['id']=='model')['options']
             assert len(models)==4 and models[0]==dict(name='claude/opus 5.6',value='claude/claude-opus-5-6')
             assert models[1]['name']=='claude/sonnet 5.6'
+            if not _:
+                sid=c.call("session/new",dict(cwd=str(root)))['sessionId']
+                c.prompt(sid,'not in ledger')
+                raw=(root/'counts'/(sid+'.jsonl')).read_text(encoding='utf-8')
+                assert 'not in ledger' not in raw and 'fake-key' not in raw
+                assert json.loads(raw)['input']==600 and json.loads(raw)['output']==3
             assert [v['value'] for v in next(o for o in options if o['id']=='effort')['options']]==['low','high','max']
         finally:c.close()
     assert server.catalogues==1

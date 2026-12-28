@@ -140,6 +140,7 @@ pub struct Reply {
     pub blocks: Vec<V>,
     pub reason: String,
     pub tokens: u64,
+    pub usage: V,
 }
 pub async fn stream(
     client: &Client,
@@ -195,6 +196,7 @@ pub async fn stream(
     let mut args = String::new();
     let mut reason = None;
     let mut tokens = 0;
+    let mut usage = V::Null;
     let mut started = false;
     while let Some(e) = events
         .try_next()
@@ -207,6 +209,7 @@ pub async fn stream(
                 ensure!(!started, "Duplicate message start");
                 started = true;
                 let u = &e["message"]["usage"];
+                usage = u.clone();
                 if std::env::var_os("MAGPIE_TIMINGS").is_some() {
                     eprintln!(
                         "magpie cache_read={} cache_write={}",
@@ -289,7 +292,10 @@ pub async fn stream(
                 if let Some(v) = e["delta"]["stop_reason"].as_str() {
                     reason = Some(v.to_string())
                 }
-                tokens += e["usage"]["output_tokens"].as_u64().unwrap_or(0);
+                if let Some(n) = e["usage"]["output_tokens"].as_u64() {
+                    tokens = tokens.saturating_add(n);
+                    usage["output_tokens"] = V::from(n);
+                }
             }
             "message_stop" => {
                 blocks.retain(|b| {
@@ -300,6 +306,7 @@ pub async fn stream(
                     "Incomplete response"
                 );
                 return Ok(Reply {
+                    usage,
                     blocks,
                     reason: reason.context("Missing stop reason")?,
                     tokens,

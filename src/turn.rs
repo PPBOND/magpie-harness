@@ -170,6 +170,60 @@ fn plain(blocks: &[V]) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
+// A separate, append-only usage ledger. Never include message text, tool inputs or keys.
+fn record_usage(s: &Session, reply: &wire::Reply, first: bool) {
+    use std::io::Write;
+    let Some(dir) = std::env::var_os("ARCO_MAGPIE_USAGE_DIR")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+    else {
+        return;
+    };
+    let u = &reply.usage;
+    let num = |name: &str| u[name].as_u64().unwrap_or(0);
+    let read = num("cache_read_input_tokens")
+        .max(
+            u["input_tokens_details"]["cached_tokens"]
+                .as_u64()
+                .unwrap_or(0),
+        )
+        .max(
+            u["prompt_tokens_details"]["cached_tokens"]
+                .as_u64()
+                .unwrap_or(0),
+        );
+    let output = num("output_tokens").max(num("completion_tokens"));
+    let input = if u["prompt_tokens"].is_number() {
+        num("prompt_tokens")
+    } else if u["cache_read_input_tokens"].is_number()
+        || u["cache_creation_input_tokens"].is_number()
+    {
+        num("input_tokens")
+            .saturating_add(read)
+            .saturating_add(num("cache_creation_input_tokens"))
+    } else {
+        num("input_tokens")
+    };
+    if input == 0 && output == 0 {
+        return;
+    }
+    let row = json!({"timestamp":crate::store::now(),"model":s.model,"cwd":s.cwd,
+        "turns":u8::from(first),"requests":1,"input":input,"cachedInput":read.min(input),"output":output,"reasoning":0});
+    let write = || -> Result<()> {
+        std::fs::create_dir_all(&dir)?;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(dir.join(format!("{}.jsonl", s.id)))?;
+        let mut bytes = serde_json::to_vec(&row)?;
+        bytes.push(b'\n');
+        file.write_all(&bytes)?;
+        Ok(())
+    };
+    if write().is_err() {
+        eprintln!("Could not record local usage");
+    }
+}
 fn request(app: &App, s: &Session, system: &str, messages: Vec<V>, summary: bool) -> V {
     let opus = s.model.contains("opus-5-6");
     let info = app.models.iter().find(|m| m.id == s.model);
@@ -246,6 +300,7 @@ async fn compact(
         |_| Ok(()),
     )
     .await?;
+    record_usage(s, &result, false);
     let summary = plain(&result.blocks);
     ensure!(
         result.reason == "end_turn"
@@ -391,11 +446,12 @@ async fn work(
         crate::delta::recover(&app.cache, &scope, &buf, hint);
     }
     serde_json::to_writer(&mut buf, &input)?;
-    for _ in 0..24 {
+    for step in 0..24 {
         buf.extend_from_slice(b"]}");
         let frozen = bytes::Bytes::from(buf);
         let reply =
             wire::stream(&client, app.gw.path, frozen.clone(), |txt| text(&s.id, txt)).await?;
+        record_usage(s, &reply, step == 0);
         if reply.tokens > 0 {
             update(
                 &s.id,
