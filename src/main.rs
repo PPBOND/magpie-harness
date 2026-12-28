@@ -1,4 +1,5 @@
 mod delta;
+mod mcp;
 mod models;
 mod openai;
 mod store;
@@ -9,7 +10,7 @@ mod wire;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value as V, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env,
     io::Write,
     path::PathBuf,
@@ -23,7 +24,14 @@ use tokio::{
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_MODEL: &str = "claude/claude-opus-5-6";
 const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
-type Approvals = Mutex<HashMap<String, (String, oneshot::Sender<bool>)>>;
+type Approvals = Mutex<HashMap<String, (String, oneshot::Sender<Grant>)>>;
+#[derive(Clone, Copy, PartialEq)]
+enum Grant {
+    Deny,
+    Once,
+    /// This tool, for as long as the session stays attached.
+    Always,
+}
 struct Active {
     cancel: Option<oneshot::Sender<()>>,
     closing: Vec<V>,
@@ -46,6 +54,28 @@ struct App {
     cache: delta::Cache,
     busy: Mutex<HashMap<String, Active>>,
     approvals: Approvals,
+    /// The MCP servers of each attached session that has any.
+    mcp: Mutex<HashMap<String, Arc<mcp::Servers>>>,
+    /// MCP tools the user always allows, by session.
+    granted: Mutex<HashMap<String, HashSet<String>>>,
+}
+impl App {
+    /// Puts a session's servers in place of those it had, which end on their own.
+    fn attach(&self, id: &str, servers: Option<Arc<mcp::Servers>>) {
+        let mut all = self.mcp.lock().unwrap();
+        let old = match servers {
+            Some(servers) => {
+                servers.refresh();
+                all.insert(id.into(), servers)
+            }
+            None => all.remove(id),
+        };
+        drop(all);
+        self.granted.lock().unwrap().remove(id);
+        if let Some(old) = old {
+            tokio::spawn(async move { old.close().await });
+        }
+    }
 }
 fn send(v: V) -> Result<()> {
     let mut line = serde_json::to_vec(&v)?;
@@ -79,22 +109,25 @@ fn options(app: &App, model: &str, effort: &str, mode: &str) -> V {
     }
     v.push(json!({"id":"mode","name":"Permissions","category":"mode","type":"select","currentValue":mode,
         "options":[
-            {"value":"read-only","name":"Read Only","description":"Read workspace files. No file edits."},
-            {"value":"auto","name":"Auto","description":"Read workspace files and ask before each edit."},
-            {"value":"full-access","name":"Full Access","description":"Read and edit local files outside the workspace without asking, as the current OS user."}
+            {"value":"read-only","name":"Read Only","description":"Read workspace files. No file edits. MCP tools only if marked read-only, after asking."},
+            {"value":"auto","name":"Auto","description":"Read workspace files. Ask before each edit and MCP tool."},
+            {"value":"full-access","name":"Full Access","description":"Read and edit local files outside the workspace and run MCP tools without asking, as the current OS user."}
         ]}));
     json!({"configOptions":v})
 }
 fn session_info(app: &App, s: &Session) -> V {
     let mut v = options(app, &s.model, &s.effort, &s.mode);
     v["sessionId"] = json!(s.id);
-    v["availableCommands"] = json!([
+    v["availableCommands"] = commands();
+    v
+}
+fn commands() -> V {
+    json!([
  {"name":"remember","description":"Save one project note","input":{"hint":"note"}},
  {"name":"memory","description":"List project notes"},
  {"name":"forget","description":"Forget one note","input":{"hint":"id"}},
  {"name":"history","description":"Search project history locally","input":{"hint":"query"}},
- {"name":"compact","description":"Checkpoint earlier turns, keeping full history"}]);
-    v
+ {"name":"compact","description":"Checkpoint earlier turns, keeping full history"}])
 }
 fn command(
     app: &Arc<App>,
@@ -107,7 +140,7 @@ fn command(
     let cwd = || project(p["cwd"].as_str().context("Missing project directory")?);
     match method {
         "initialize" => Ok(
-            json!({"protocolVersion":1,"agentInfo":{"name":"arco-magpie","title":"Magpie","version":VERSION},"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true},"sessionCapabilities":{"list":{},"resume":{},"options":{},"close":{},"delete":{}}},"authMethods":[]}),
+            json!({"protocolVersion":1,"agentInfo":{"name":"arco-magpie","title":"Magpie","version":VERSION},"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true},"mcpCapabilities":{"http":true,"sse":false},"sessionCapabilities":{"list":{},"resume":{},"options":{},"close":{},"delete":{}}},"authMethods":[]}),
         ),
         "session/options" => Ok(options(app, &app.models[0].id, &app.effort, "auto")),
         "session/list" => {
@@ -117,11 +150,8 @@ fn command(
             db.list(filter.as_deref(), offset)
         }
         "session/new" | "session/load" | "session/resume" => {
-            ensure!(
-                !p["mcpServers"].as_array().is_some_and(|x| !x.is_empty()),
-                "External MCP not supported"
-            );
             let path = cwd()?;
+            let servers = mcp::Servers::parse(&p["mcpServers"], &path)?;
             let s = if method == "session/new" {
                 db.new_session(&path, &app.models[0].id, &app.effort)?
             } else {
@@ -134,6 +164,7 @@ fn command(
                 }
                 s
             };
+            app.attach(&s.id, servers);
             attached.insert(s.id.clone(), path);
             Ok(session_info(app, &s))
         }
@@ -146,6 +177,7 @@ fn command(
                     .execute("DELETE FROM sessions WHERE id=?1 AND title IS NULL", [id])?;
             }
             attached.remove(id);
+            app.attach(id, None);
             app.cache.lock().unwrap().forget(&id.replace('-', ""));
             Ok(json!({}))
         }
@@ -195,7 +227,12 @@ fn dispatch(app: &Arc<App>, mut req: V, attached: &mut HashMap<String, String>) 
             && let Some((_, tx)) = app.approvals.lock().unwrap().remove(k)
         {
             let x = &req["result"]["outcome"];
-            let _ = tx.send(x["outcome"] == "selected" && x["optionId"] == "allow");
+            let grant = match x["optionId"].as_str() {
+                Some("allow") if x["outcome"] == "selected" => Grant::Once,
+                Some("always") if x["outcome"] == "selected" => Grant::Always,
+                _ => Grant::Deny,
+            };
+            let _ = tx.send(grant);
         }
         return Ok(());
     }
@@ -269,6 +306,7 @@ fn dispatch(app: &Arc<App>, mut req: V, attached: &mut HashMap<String, String>) 
                 let mut running = app.busy.lock().unwrap();
                 let closed = running.remove(&s.id).unwrap().closing;
                 if !closed.is_empty() {
+                    app.attach(&s.id, None);
                     app.cache.lock().unwrap().forget(&s.id.replace('-', ""));
                 }
                 drop(guard);
@@ -291,8 +329,24 @@ fn dispatch(app: &Arc<App>, mut req: V, attached: &mut HashMap<String, String>) 
         });
         return Ok(());
     }
-    reply(id, command(app, &method, &p, attached))
+    let answer = command(app, &method, &p, attached);
+    let opened = match (&answer, method.as_str()) {
+        (Ok(v), "session/new" | "session/load" | "session/resume") => {
+            v["sessionId"].as_str().map(str::to_owned)
+        }
+        _ => None,
+    };
+    reply(id, answer)?;
+    // After the answer, since the client learns the id of a new session from it.
+    if let Some(sid) = opened {
+        update(
+            &sid,
+            json!({"sessionUpdate":"available_commands_update","availableCommands":commands()}),
+        )?;
+    }
+    Ok(())
 }
+/// Where all profiles keep their data, none of which the file tools may touch.
 fn home() -> Result<PathBuf> {
     if let Some(path) = env::var_os("ARCO_MAGPIE_HOME") {
         return Ok(path.into());
@@ -304,6 +358,24 @@ fn home() -> Result<PathBuf> {
     )
     .join("ArcoMagpie"))
 }
+/// The data of this process: a client that shares the computer with others names its own profile.
+fn profile() -> Result<PathBuf> {
+    let root = home()?;
+    ensure!(root.is_absolute(), "ARCO_MAGPIE_HOME must be absolute");
+    let name = env::var("ARCO_MAGPIE_PROFILE").unwrap_or_default();
+    if name.is_empty() {
+        return Ok(root);
+    }
+    ensure!(
+        name.len() <= 100
+            && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')),
+        "ARCO_MAGPIE_PROFILE takes letters, digits, - and _"
+    );
+    Ok(root.join("profiles").join(name))
+}
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     if matches!(args.first().map(String::as_str), Some("--version" | "-V")) {
@@ -312,7 +384,7 @@ fn main() -> Result<()> {
     }
     if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
         println!(
-            "arco-magpie [acp]  |  --version\nConfiguration: MAGPIE_BASE_URL, MAGPIE_KEY_FILE or MAGPIE_API_KEY, MAGPIE_MODELS, MAGPIE_EFFORT, ARCO_MAGPIE_HOME"
+            "arco-magpie [acp]  |  --version\nConfiguration: MAGPIE_BASE_URL, MAGPIE_KEY_FILE or MAGPIE_API_KEY, MAGPIE_MODELS, MAGPIE_EFFORT, ARCO_MAGPIE_HOME, ARCO_MAGPIE_PROFILE"
         );
         return Ok(());
     }
@@ -347,8 +419,7 @@ fn envelope_id(buf: &[u8]) -> V {
     V::Null
 }
 async fn serve(quota: bool) -> Result<()> {
-    let root = home()?;
-    ensure!(root.is_absolute(), "ARCO_MAGPIE_HOME must be absolute");
+    let root = profile()?;
     let url =
         env::var("MAGPIE_BASE_URL").context("Set MAGPIE_BASE_URL to your HTTPS gateway origin")?;
     let key = if let Some(path) = env::var_os("MAGPIE_KEY_FILE").filter(|p| !p.is_empty()) {
@@ -398,7 +469,7 @@ async fn serve(quota: bool) -> Result<()> {
         db.db
             .query_row("SELECT url FROM origin", [], |r| r.get::<_, String>(0))?
             == gw.endpoint,
-        "Use a different ARCO_MAGPIE_HOME for another gateway"
+        "Use a different ARCO_MAGPIE_HOME or ARCO_MAGPIE_PROFILE for another gateway"
     );
     let models = models::load(&gw, &db).await?;
     let app = Arc::new(App {
@@ -412,6 +483,8 @@ async fn serve(quota: bool) -> Result<()> {
         cache: Default::default(),
         busy: Default::default(),
         approvals: Default::default(),
+        mcp: Default::default(),
+        granted: Default::default(),
     });
     let mut reader = BufReader::new(tokio::io::stdin());
     let pool = Arc::downgrade(&app.cache);
@@ -463,6 +536,14 @@ async fn serve(quota: bool) -> Result<()> {
                 json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Malformed JSON-RPC input"}}),
             )?,
         }
+    }
+    let servers: Vec<_> = app.mcp.lock().unwrap().drain().map(|(_, s)| s).collect();
+    for servers in servers
+        .into_iter()
+        .map(|s| tokio::spawn(async move { s.close().await }))
+        .collect::<Vec<_>>()
+    {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(4), servers).await;
     }
     Ok(())
 }

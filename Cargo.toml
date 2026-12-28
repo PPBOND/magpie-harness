@@ -1,6 +1,6 @@
 [package]
 name = "arco-magpie"
-version = "0.5.2"
+version = "0.6.0"
 edition = "2024"
 
 [dependencies]
@@ -12,10 +12,12 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 flate2 = "1"
 http = "1"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "stream"] }
+rmcp = { version = "3.17", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde_json = "1"
 sha2 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "io-std", "sync", "time", "process", "fs"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
+which = "8"
 zstd = "0.13"

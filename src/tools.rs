@@ -1,4 +1,4 @@
-use crate::{App, send, store::Session, update};
+use crate::{App, Grant, mcp, send, store::Session, update};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value as V, json};
 use std::{
@@ -249,34 +249,71 @@ fn perform(s: &Session, name: &str, input: &V) -> Result<String> {
     }
 }
 
-pub async fn run(app: &App, s: &Session, n: i64, block: &V) -> Result<V> {
+/// Whether the user lets this call run. `session` also offers to allow the tool from now on.
+async fn ask(app: &App, s: &Session, tool: &V, session: bool) -> Result<Grant> {
+    let request = Uuid::new_v4().to_string();
+    let (tx, rx) = oneshot::channel();
+    app.approvals
+        .lock()
+        .unwrap()
+        .insert(request.clone(), (s.id.clone(), tx));
+    let mut options = vec![json!({"optionId":"allow","name":"Allow once","kind":"allow_once"})];
+    if session {
+        options.push(json!({"optionId":"always","name":"Always allow this tool in this session","kind":"allow_always"}));
+    }
+    options.push(json!({"optionId":"deny","name":"Deny","kind":"reject_once"}));
+    send(
+        json!({"jsonrpc":"2.0","id":request,"method":"session/request_permission","params":{
+  "sessionId":s.id,"toolCall":tool,"options":options}}),
+    )?;
+    Ok(rx.await.unwrap_or(Grant::Deny))
+}
+pub async fn run(app: &App, s: &Session, n: i64, block: &V, set: &mcp::Toolset) -> Result<V> {
     let call = block["id"].as_str().context("Tool ID missing")?;
     let name = block["name"].as_str().context("Tool name missing")?;
     let input = &block["input"];
-    let title = format!("{} · {}", name, input["path"].as_str().unwrap_or(""));
-    let mut tool = json!({"toolCallId":call,"title":title,"kind":if name=="edit_file"{"edit"}else{"read"},"status":"pending","rawInput":input});
-    if name == "edit_file" {
-        tool["content"] = json!([{"type":"content","content":{"type":"text","text":serde_json::to_string_pretty(input)?}}]);
+    let external = set.get(name);
+    let title = match external {
+        Some(tool) => tool.title.clone(),
+        None => format!("{} · {}", name, input["path"].as_str().unwrap_or("")),
+    };
+    let kind = match (external, name) {
+        (Some(tool), _) if tool.read_only => "read",
+        (Some(_), _) => "other",
+        (None, "edit_file") => "edit",
+        _ => "read",
+    };
+    let mut tool_call =
+        json!({"toolCallId":call,"title":title,"kind":kind,"status":"pending","rawInput":input});
+    if name == "edit_file" || external.is_some() {
+        tool_call["content"] = json!([{"type":"content","content":{"type":"text","text":serde_json::to_string_pretty(input)?}}]);
     }
-    let mut event = tool.clone();
+    let mut event = tool_call.clone();
     event["sessionUpdate"] = json!("tool_call");
     update(&s.id, event)?;
-    let allowed = match (s.mode.as_str(), name) {
-        ("read-only" | "auto" | "full-access", "read_file" | "list_files") => true,
-        ("full-access", "edit_file") => true,
-        ("auto", "edit_file") => {
-            let request = Uuid::new_v4().to_string();
-            let (tx, rx) = oneshot::channel();
-            app.approvals
+    let allowed = match (external, s.mode.as_str(), name) {
+        (Some(_), "full-access", _) => true,
+        // Whether a tool only reads is the server's word, so the user is asked all the same.
+        (Some(tool), mode, _) if mode == "auto" || (mode == "read-only" && tool.read_only) => {
+            let known = app
+                .granted
                 .lock()
                 .unwrap()
-                .insert(request.clone(), (s.id.clone(), tx));
-            send(
-                json!({"jsonrpc":"2.0","id":request,"method":"session/request_permission","params":{
-  "sessionId":s.id,"toolCall":tool,"options":[{"optionId":"allow","name":"Allow once","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]}}),
-            )?;
-            rx.await.unwrap_or(false)
+                .get(&s.id)
+                .is_some_and(|tools| tools.contains(name));
+            known
+                || match ask(app, s, &tool_call, true).await? {
+                    Grant::Always => {
+                        let mut granted = app.granted.lock().unwrap();
+                        granted.entry(s.id.clone()).or_default().insert(name.into());
+                        true
+                    }
+                    grant => grant == Grant::Once,
+                }
         }
+        (None, "read-only" | "auto" | "full-access", "read_file" | "list_files") => true,
+        (None, "full-access", "edit_file") => true,
+        (None, "auto", "edit_file") => ask(app, s, &tool_call, false).await? == Grant::Once,
         _ => false,
     };
     let result = if allowed {
@@ -289,14 +326,22 @@ pub async fn run(app: &App, s: &Session, n: i64, block: &V) -> Result<V> {
                 .is_some_and(|turn| turn.cancel.is_some()),
             "Turn stopped before execution"
         );
-        let db = app.store.lock().unwrap();
-        db.db.execute(
-            "INSERT INTO actions(turn,name,state) VALUES(?1,?2,'started')",
-            rusqlite::params![n, title],
-        )?;
-        let id = db.db.last_insert_rowid();
-        drop(db);
-        let res = perform(s, name, input);
+        let id = {
+            let db = app.store.lock().unwrap();
+            db.db.execute(
+                "INSERT INTO actions(turn,name,state) VALUES(?1,?2,'started')",
+                rusqlite::params![n, title],
+            )?;
+            db.db.last_insert_rowid()
+        };
+        let res = match external {
+            Some(tool) => match tool.call(input).await {
+                Ok((text, false)) => Ok(text),
+                Ok((text, true)) => Err(anyhow::anyhow!(text)),
+                Err(error) => Err(error.context("MCP call failed")),
+            },
+            None => perform(s, name, input),
+        };
         let db = app.store.lock().unwrap();
         db.db.execute(
             "UPDATE actions SET state=?1 WHERE id=?2",
@@ -309,7 +354,7 @@ pub async fn run(app: &App, s: &Session, n: i64, block: &V) -> Result<V> {
         ))
     };
     let failed = result.is_err();
-    let text = result.unwrap_or_else(|err| err.to_string());
+    let text = result.unwrap_or_else(|err| format!("{err:#}"));
     update(
         &s.id,
         json!({"sessionUpdate":"tool_call_update","toolCallId":call,"status":if failed{"failed"}else{"completed"},"content":[{"type":"content","content":{"type":"text","text":text}}]}),

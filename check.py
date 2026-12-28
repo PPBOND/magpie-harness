@@ -106,7 +106,7 @@ class Harness:
             if r is None:raise RuntimeError("unexpected exit "+str(self.p.poll()))
             if r.get("method")=="session/request_permission":
                 self.asks+=1
-                self.send(dict(id=r["id"],result={"outcome":{"outcome":"selected","optionId":"allow" if allow else "deny"}}))
+                self.send(dict(id=r["id"],result={"outcome":{"outcome":"selected","optionId":allow if isinstance(allow,str) else "allow" if allow else "deny"}}))
             elif r.get("method")=="session/update":self.events.append(r['params']['update'])
             else:
                 assert r["id"]==self.i
