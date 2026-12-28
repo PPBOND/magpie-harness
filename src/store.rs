@@ -50,6 +50,9 @@ impl Store {
  CREATE TABLE IF NOT EXISTS usage(sid TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,used INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS turns(n INTEGER PRIMARY KEY AUTOINCREMENT,sid TEXT REFERENCES sessions(id) ON DELETE CASCADE,question TEXT NOT NULL,answer TEXT,state TEXT NOT NULL,stamp TEXT NOT NULL);
  CREATE INDEX IF NOT EXISTS timeline ON turns(sid,n);
+ CREATE TABLE IF NOT EXISTS prefixes(sid TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,digest BLOB NOT NULL);
+ CREATE TABLE IF NOT EXISTS projection(n INTEGER PRIMARY KEY REFERENCES turns(n) ON DELETE CASCADE,body TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS pending_results(turn INTEGER REFERENCES turns(n) ON DELETE CASCADE,idx INTEGER,result TEXT,PRIMARY KEY(turn,idx));
  CREATE VIRTUAL TABLE IF NOT EXISTS texts USING fts5(body,tokenize='trigram');
  CREATE TRIGGER IF NOT EXISTS forget_text AFTER DELETE ON turns BEGIN DELETE FROM texts WHERE rowid=old.n; END;
  CREATE TABLE IF NOT EXISTS hints(sid TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,bytes INTEGER,sha BLOB,stamp INTEGER);
@@ -121,8 +124,31 @@ impl Store {
         tx.commit()?;
         Ok(n)
     }
-    pub fn finish(&self, n: i64, state: &str, answer: &[V], prompt: &str) -> Result<()> {
+    // Keep the unresolved batch durable before the first effect. A crash must not
+    // turn a missing response into permission to repeat the operation.
+    pub fn stage(&self, n: i64, answer: &[V]) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;
+        tx.execute("DELETE FROM pending_results WHERE turn=?", [n])?;
+        ensure!(
+            tx.execute(
+                "UPDATE turns SET answer=?1 WHERE n=?2 AND state='pending'",
+                params![serde_json::to_string(answer)?, n]
+            )? == 1,
+            "Stale batch"
+        );
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn finish(
+        &self,
+        n: i64,
+        state: &str,
+        answer: &[V],
+        prompt: &str,
+        usage: u64,
+    ) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute("DELETE FROM pending_results WHERE turn=?", [n])?;
         ensure!(
             tx.execute(
                 "UPDATE turns SET answer=?1,state=?2 WHERE n=?3 AND state='pending'",
@@ -131,6 +157,12 @@ impl Store {
             "Stale turn"
         );
         if state == "ok" {
+            tx.execute(
+                "INSERT OR REPLACE INTO usage SELECT sid,?1 FROM turns WHERE n=?2",
+                params![i64::try_from(usage)?, n],
+            )?;
+        }
+        if matches!(state, "ok" | "partial") {
             let mut visible = String::from(prompt);
             for block in answer
                 .iter()
@@ -153,11 +185,39 @@ impl Store {
         Ok(())
     }
     pub fn recover(&self, id: &str) -> Result<()> {
+        let mut pending = self.db.prepare(
+            "SELECT n,answer FROM turns WHERE sid=? AND state='pending' AND answer IS NOT NULL",
+        )?;
+        let batches = pending
+            .query_map([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (n, raw) in batches {
+            let mut answer: Vec<V> = serde_json::from_str(&raw)?;
+            let results = answer.last_mut().context("Empty tool batch")?["content"]
+                .as_array_mut()
+                .context("Missing results")?;
+            let mut query = self
+                .db
+                .prepare("SELECT idx,result FROM pending_results WHERE turn=?")?;
+            let mut rows = query.query([n])?;
+            while let Some(r) = rows.next()? {
+                let slot = results
+                    .get_mut(usize::try_from(r.get::<_, i64>(0)?)?)
+                    .context("Unknown result")?;
+                *slot = serde_json::from_str(&r.get::<_, String>(1)?)?;
+            }
+            drop(rows);
+            Self::interruption(&mut answer, "interrupted");
+            self.finish(n, "partial", &answer, "", 0)?;
+        }
         self.db.execute(
             "UPDATE turns SET state='interrupted' WHERE sid=?1 AND state='pending'",
             [id],
         )?;
         Ok(())
+    }
+    pub fn interruption(answer: &mut Vec<V>, status: &str) {
+        answer.push(json!({"role":"assistant","content":[{"type":"text","text":format!("[{status}] Interrupted turn. Verify any uncertain tool effects before continuing. No automatic retry.")}]}));
     }
     pub fn checkpoint(&self, id: &str) -> Result<(i64, String)> {
         Ok(self
@@ -170,10 +230,47 @@ impl Store {
             .optional()?
             .unwrap_or_default())
     }
+    // Signed reasoning is only reusable under the exact same prefix. Preserve
+    // original transcripts and materialize the changed wire projection once.
+    pub fn prepare_prefix(&self, id: &str, cut: i64, header: &[u8], path: &str) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::new()
+            .chain_update(path)
+            .chain_update(cut.to_le_bytes())
+            .chain_update(header)
+            .finalize();
+        let tx = self.db.unchecked_transaction()?;
+        if tx.execute("INSERT INTO prefixes VALUES(?1,?2) ON CONFLICT(sid) DO UPDATE SET digest=excluded.digest WHERE digest<>excluded.digest",params![id,&digest[..]])?==0 {
+            return Ok(());
+        }
+        {
+            let mut q=tx.prepare("SELECT n,answer FROM turns WHERE sid=?1 AND n>?2 AND state IN ('ok','partial') AND instr(answer,'thinking')>0 AND NOT EXISTS (SELECT 1 FROM projection p WHERE p.n=turns.n)")?;
+            let mut rows = q.query(params![id, cut])?;
+            while let Some(row) = rows.next()? {
+                let mut messages: Vec<V> = serde_json::from_slice(row.get_ref(1)?.as_bytes()?)?;
+                for msg in &mut messages {
+                    if msg["role"] == "assistant" {
+                        let blocks = msg["content"]
+                            .as_array_mut()
+                            .context("Missing assistant content")?;
+                        blocks.retain(|b| {
+                            !matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking"))
+                        });
+                    }
+                }
+                tx.execute(
+                    "INSERT INTO projection VALUES(?1,?2)",
+                    params![row.get::<_, i64>(0)?, serde_json::to_string(&messages)?],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
     // Columns are serialized by this process. Keep complete turns intact, including tool pairs.
     pub fn append_history(&self, id: &str, cut: i64, buf: &mut Vec<u8>) -> Result<()> {
         let mut q = self.db.prepare(
-            "SELECT question,answer FROM turns WHERE sid=?1 AND n>?2 AND state='ok' ORDER BY n",
+            "SELECT question,coalesce(body,answer) FROM turns LEFT JOIN projection USING(n) WHERE sid=?1 AND n>?2 AND state IN ('ok','partial') ORDER BY n",
         )?;
         let mut rows = q.query(params![id, cut])?;
         while let Some(row) = rows.next()? {
@@ -195,7 +292,7 @@ impl Store {
             |r|Ok((r.get::<_,i64>(0)? as usize,r.get(1)?,r.get::<_,i64>(2)? as u64))).optional()?)
     }
     pub fn turns(&self, id: &str, after: i64, until: i64) -> Result<Vec<(i64, Vec<V>)>> {
-        let mut q=self.db.prepare("SELECT n,question,answer FROM turns WHERE sid=?1 AND state='ok' AND n>?2 AND n<=?3 ORDER BY n")?;
+        let mut q=self.db.prepare("SELECT n,question,answer FROM turns WHERE sid=?1 AND state IN ('ok','partial') AND n>?2 AND n<=?3 ORDER BY n")?;
         let mut result = Vec::new();
         let mut rows = q.query(params![id, after, until])?;
         while let Some(row) = rows.next()? {

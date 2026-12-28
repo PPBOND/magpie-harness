@@ -162,7 +162,26 @@ pub async fn stream(
                 .status()
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| "transport or TLS failure".into());
-            anyhow::anyhow!("Magpie {status}. No automatic resend.")
+            let message = e
+                .downcast_ref::<anthropic::error::ApiError>()
+                .and_then(|api| api.message())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let hint = if message.contains("too long")
+                || message.contains("context length")
+                || message.contains("context window")
+            {
+                " Prompt is too long. Try /compact or reduce the input."
+            } else if message.contains("thinking") || message.contains("signature") {
+                " The gateway rejected a reasoning block."
+            } else if message.contains("rate limit") || status.starts_with("429") {
+                " The gateway rate limit was reached."
+            } else if status.starts_with("529") || status.starts_with("503") {
+                " The upstream service is temporarily unavailable."
+            } else {
+                ""
+            };
+            anyhow::anyhow!("Magpie {status}.{hint} No automatic resend.")
         })?;
     if path != "/v1/messages" {
         return crate::openai::receive(path, response.into_events(), delta).await;
@@ -188,6 +207,13 @@ pub async fn stream(
                 ensure!(!started, "Duplicate message start");
                 started = true;
                 let u = &e["message"]["usage"];
+                if std::env::var_os("MAGPIE_TIMINGS").is_some() {
+                    eprintln!(
+                        "magpie cache_read={} cache_write={}",
+                        u["cache_read_input_tokens"].as_u64().unwrap_or(0),
+                        u["cache_creation_input_tokens"].as_u64().unwrap_or(0)
+                    );
+                }
                 tokens = [
                     "input_tokens",
                     "cache_read_input_tokens",
@@ -266,6 +292,9 @@ pub async fn stream(
                 tokens += e["usage"]["output_tokens"].as_u64().unwrap_or(0);
             }
             "message_stop" => {
+                blocks.retain(|b| {
+                    b["type"] != "text" || b["text"].as_str().is_some_and(|v| !v.trim().is_empty())
+                });
                 ensure!(
                     started && open.is_none() && !blocks.is_empty(),
                     "Incomplete response"

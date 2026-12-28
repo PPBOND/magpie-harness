@@ -85,6 +85,27 @@ fn path(s: &Session, rel: &str) -> Result<PathBuf> {
                 && !matches!(
                     s.as_str(),
                     ".git"
+                        | ".git-credentials"
+                        | ".netrc"
+                        | "_netrc"
+                        | ".npmrc"
+                        | ".pypirc"
+                        | ".docker"
+                        | ".kube"
+                        | ".azure"
+                        | ".gnupg"
+                        | "gcloud"
+                        | "hosts.yml"
+                        | "credentials"
+                        | "credentials.json"
+                        | "credentials.db"
+                        | "credentials.toml"
+                        | "id_rsa"
+                        | "id_dsa"
+                        | "id_ed25519"
+                        | "id_ecdsa"
+                        | "id_ed25519_sk"
+                        | "id_ecdsa_sk"
                         | ".ssh"
                         | ".arco"
                         | ".aws"
@@ -118,29 +139,21 @@ fn path(s: &Session, rel: &str) -> Result<PathBuf> {
             }
         }
     }
-    ensure!(
-        p == base
-            || p.parent()
-                .context("Missing parent")?
-                .canonicalize()?
-                .starts_with(&base),
-        "Outside workspace"
-    );
-    ensure!(
-        !p.starts_with(crate::home()?.canonicalize()?),
-        "Plugin data is private"
-    );
+    let private = crate::home()?.canonicalize()?;
+    if p != base {
+        let parent = p.parent().context("Missing parent")?.canonicalize()?;
+        ensure!(parent.starts_with(&base), "Outside workspace");
+        ensure!(!parent.starts_with(&private), "Plugin data is private");
+    }
+    ensure!(!p.starts_with(&private), "Plugin data is private");
     if let Ok(target) = p.canonicalize() {
-        if let Some(key) = std::env::var_os("MAGPIE_KEY_FILE") {
+        if let Some(key) = std::env::var_os("MAGPIE_KEY_FILE").filter(|p| !p.is_empty()) {
             ensure!(
                 target != Path::new(&key).canonicalize()?,
                 "Gateway credential is private"
             );
         }
-        ensure!(
-            !target.starts_with(crate::home()?.canonicalize()?),
-            "Plugin data is private"
-        );
+        ensure!(!target.starts_with(&private), "Plugin data is private");
     }
     Ok(p)
 }
@@ -158,10 +171,15 @@ fn perform(s: &Session, name: &str, input: &V) -> Result<String> {
     match name {
         "list_files" => {
             let mut names = fs::read_dir(p)?
-                .take(300)
+                .take(301)
                 .map(|x| x.map(|v| v.file_name().to_string_lossy().into_owned()))
                 .collect::<std::io::Result<Vec<_>>>()?;
+            let truncated = names.len() > 300;
+            names.truncate(300);
             names.sort();
+            if truncated {
+                names.push("[truncated after 300 entries]".into());
+            }
             Ok(names.join("\n"))
         }
         "read_file" => {
@@ -188,8 +206,18 @@ fn perform(s: &Session, name: &str, input: &V) -> Result<String> {
                 return Ok("Created new file.".into());
             }
             let original = read(&p)?;
+            // read_file presents lines without their terminators. Keep the file's convention.
+            let crlf = original.contains("\r\n")
+                && original
+                    .match_indices('\n')
+                    .all(|(i, _)| i > 0 && original.as_bytes()[i - 1] == b'\r');
+            let normalize = |s: &str| {
+                let lf = s.replace("\r\n", "\n");
+                if crlf { lf.replace('\n', "\r\n") } else { lf }
+            };
+            let (old, new) = (normalize(old), normalize(new));
             ensure!(
-                original.matches(old).count() == 1,
+                original.matches(&old).count() == 1,
                 "old_text must match exactly once"
             );
             let perms = p.metadata()?.permissions();
@@ -201,7 +229,7 @@ fn perform(s: &Session, name: &str, input: &V) -> Result<String> {
                 .open(&temp)?;
             let result = (|| -> Result<()> {
                 f.set_permissions(perms)?;
-                f.write_all(original.replacen(old, new, 1).as_bytes())?;
+                f.write_all(original.replacen(&old, &new, 1).as_bytes())?;
                 f.sync_all()?;
                 drop(f);
                 ensure!(
@@ -252,10 +280,19 @@ pub async fn run(app: &App, s: &Session, n: i64, block: &V) -> Result<V> {
         _ => false,
     };
     let result = if allowed {
+        tokio::task::yield_now().await;
+        ensure!(
+            app.busy
+                .lock()
+                .unwrap()
+                .get(&s.id)
+                .is_some_and(|turn| turn.cancel.is_some()),
+            "Turn stopped before execution"
+        );
         let db = app.store.lock().unwrap();
         db.db.execute(
             "INSERT INTO actions(turn,name,state) VALUES(?1,?2,'started')",
-            rusqlite::params![n, name],
+            rusqlite::params![n, title],
         )?;
         let id = db.db.last_insert_rowid();
         drop(db);

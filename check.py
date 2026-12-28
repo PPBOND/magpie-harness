@@ -24,6 +24,9 @@ class Mock(BaseHTTPRequestHandler):
         req=json.loads(raw);requests.append(req)
         last=req['messages'][-1]['content']
         q=last[0].get('text','') if isinstance(last,list) else last
+        if getattr(self.server,"fail_follow_up",False) and isinstance(last,list) and last[0]["type"]=="tool_result":
+            self.server.fail_follow_up=False
+            self.send_response(529);self.end_headers();return
         if q=="limit":
             self.send_response(429);self.end_headers();return
         self.send_response(200)
@@ -41,7 +44,12 @@ class Mock(BaseHTTPRequestHandler):
             return
         if q=="delay":time.sleep(5);return
         if q=="partial":return
-        if q.startswith("tool:"):
+        if q=="crlf":
+            e('content_block_start',index=0,content_block={"type":"tool_use","id":"crlf","name":"edit_file","input":{}})
+            args=json.dumps(dict(path="lines.txt",old_text="one\ntwo",new_text="a\nb"))
+            e('content_block_delta',index=0,delta={"type":"input_json_delta","partial_json":args})
+            reason="tool_use"
+        elif q.startswith("tool:"):
             name,path=q[5:].split(":",1)
             e('content_block_start',index=0,content_block={"type":"tool_use","id":"tool_1","name":name,"input":{}})
             args=json.dumps(dict(path=path,old_text="",new_text="sample"))
@@ -100,6 +108,39 @@ class Harness:
     def close(self):
         self.p.stdin.close();self.p.wait(timeout=6)
         assert self.p.returncode==0
+
+def recovery(root,env,server):
+    a=root/'work';a.mkdir()
+    c=Harness(root,env)
+    sid=c.call("session/new",dict(cwd=str(a)))["sessionId"]
+    server.fail_follow_up=True
+    c.prompt(sid,"create",allow=True,fail=True)
+    assert (a/'create.txt').read_text()=='abc'
+    c.close()
+    c=Harness(root,env)
+    c.call("session/load",dict(cwd=str(a),sessionId=sid))
+    assert 'No automatic retry' in c.text()
+    c.prompt(sid,'continue')
+    request=requests[-1]
+    assert 'create.txt' in str(request['messages']) and request['messages'][2]['content'][0]['type']=='tool_result'
+    assert request['max_tokens']==128000 and c.asks==0
+    for sep in ['\r\n','\n']:
+        path=a/'lines.txt'
+        path.write_bytes(f'one{sep}two{sep}'.encode())
+        c.prompt(sid,'crlf',allow=True)
+        assert path.read_bytes()==f'a{sep}b{sep}'.encode()
+    rid=c.i+1
+    c.send(dict(id=rid,method='session/prompt',params=dict(sessionId=sid,prompt=[dict(type='text',text='delay')])))
+    deadline=time.monotonic()+3
+    while requests[-1]['messages'][-1]['content'][0].get('text')!='delay' and time.monotonic()<deadline:time.sleep(.01)
+    c.send(dict(id=rid+1,method='session/close',params=dict(sessionId=sid)))
+    replies={}
+    while len(replies)<2:
+        r=c.out.get(timeout=4)
+        if 'id' in r:replies[r['id']]=r['result']
+    assert replies[rid]['stopReason']=='cancelled' and replies[rid+1]=={}
+    c.close()
+    print('PASS durable interrupted edit, no implicit replay, LF/CRLF, close in flight')
 
 def permissions(root,env):
     workspace=root/'project';workspace.mkdir()
@@ -252,7 +293,9 @@ if __name__=="__main__":
             server=ThreadingHTTPServer(('127.0.0.1',0),Mock)
             threading.Thread(target=server.serve_forever,daemon=True).start()
             env.update(MAGPIE_BASE_URL='http://127.0.0.1:'+str(server.server_port),MAGPIE_API_KEY='fake-key')
-            if '--permissions' in sys.argv:
+            if '--recovery' in sys.argv:
+                recovery(root,env,server)
+            elif '--permissions' in sys.argv:
                 permissions(root,env)
             else:
                 test(root,env)

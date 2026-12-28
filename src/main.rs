@@ -23,14 +23,26 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_MODEL: &str = "claude/claude-opus-5-6";
 const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 type Approvals = Mutex<HashMap<String, (String, oneshot::Sender<bool>)>>;
+struct Active {
+    cancel: Option<oneshot::Sender<()>>,
+    closing: Vec<V>,
+}
+impl Active {
+    fn stop(&mut self) {
+        if let Some(tx) = self.cancel.take() {
+            let _ = tx.send(());
+        }
+    }
+}
 struct App {
     store: Mutex<Store>,
     gw: wire::Gateway,
     models: Vec<String>,
     effort: String,
     window: u64,
+    output_limit: Option<u64>,
     cache: delta::Cache,
-    busy: Mutex<HashMap<String, Option<oneshot::Sender<()>>>>,
+    busy: Mutex<HashMap<String, Active>>,
     approvals: Approvals,
 }
 fn send(v: V) -> Result<()> {
@@ -112,7 +124,6 @@ fn command(
                 let _guard = db.lease(id)?;
                 let s = db.get(id)?;
                 ensure!(s.cwd == path, "Session belongs to another project");
-                ensure!(app.models.contains(&s.model), "Saved model not configured");
                 db.recover(id)?;
                 if method == "session/load" {
                     turn::replay(&db, id)?
@@ -135,7 +146,10 @@ fn command(
             Ok(json!({}))
         }
         "session/set_model" | "session/set_config_option" => {
-            let _guard = db.lease(id)?;
+            let running = method == "session/set_config_option"
+                && p["configId"] == "mode"
+                && app.busy.lock().unwrap().contains_key(id);
+            let _guard = if running { None } else { Some(db.lease(id)?) };
             let s = db.get(id)?;
             ensure!(attached.get(id) == Some(&s.cwd), "Load session first");
             let (k, v) = if method == "session/set_model" {
@@ -157,6 +171,13 @@ fn command(
                     .execute("UPDATE sessions SET effort=?1 WHERE id=?2", [val, id])?,
                 _ => bail!("Invalid option"),
             };
+            if running
+                && s.mode != val
+                && let Some(active) = app.busy.lock().unwrap().get_mut(id)
+            {
+                // A changed grant must never apply to already queued tool requests.
+                active.stop();
+            }
             let s = db.get(id)?;
             Ok(options(app, &s.model, &s.effort, &s.mode))
         }
@@ -178,11 +199,21 @@ fn dispatch(app: &Arc<App>, mut req: V, attached: &mut HashMap<String, String>) 
     let p = req["params"].take();
     let sid = p["sessionId"].as_str().unwrap_or("");
     if method == "session/cancel" {
-        if let Some(Some(tx)) = app.busy.lock().unwrap().get_mut(sid).map(Option::take) {
-            let _ = tx.send(());
+        if let Some(active) = app.busy.lock().unwrap().get_mut(sid) {
+            active.stop();
         }
         if !id.is_null() {
             reply(id, Ok(json!({})))?
+        }
+        return Ok(());
+    }
+    if method == "session/close"
+        && let Some(active) = app.busy.lock().unwrap().get_mut(sid)
+    {
+        active.stop();
+        attached.remove(sid);
+        if !id.is_null() {
+            active.closing.push(id);
         }
         return Ok(());
     }
@@ -194,6 +225,10 @@ fn dispatch(app: &Arc<App>, mut req: V, attached: &mut HashMap<String, String>) 
             let db = app.store.lock().unwrap();
             let guard = db.lease(sid)?;
             let s = db.get(sid)?;
+            ensure!(
+                app.models.contains(&s.model),
+                "Saved model unavailable. Select a configured model before sending."
+            );
             ensure!(
                 attached.get(sid) == Some(&s.cwd) && project(&s.cwd)? == s.cwd,
                 "Load the original project before sending"
@@ -209,7 +244,13 @@ fn dispatch(app: &Arc<App>, mut req: V, attached: &mut HashMap<String, String>) 
         if busy.len() >= 6 || busy.contains_key(sid) {
             return reply(id, Err(anyhow::anyhow!("Busy; no prompt was sent")));
         }
-        busy.insert(s.id.clone(), Some(tx));
+        busy.insert(
+            s.id.clone(),
+            Active {
+                cancel: Some(tx),
+                closing: vec![],
+            },
+        );
         drop(busy);
         let app = app.clone();
         let mut p = p;
@@ -219,9 +260,29 @@ fn dispatch(app: &Arc<App>, mut req: V, attached: &mut HashMap<String, String>) 
                 .lock()
                 .unwrap()
                 .retain(|_, (owner, _)| owner != &s.id);
-            app.busy.lock().unwrap().remove(&s.id);
-            drop(guard);
+            let closed = {
+                let mut running = app.busy.lock().unwrap();
+                let closed = running.remove(&s.id).unwrap().closing;
+                if !closed.is_empty() {
+                    app.cache.lock().unwrap().forget(&s.id.replace('-', ""));
+                }
+                drop(guard);
+                closed
+            };
+            let persisted = result.is_ok();
             let _ = reply(id, result.map(|reason| json!({"stopReason":reason})));
+            for close in closed {
+                let _ = reply(
+                    close,
+                    if persisted {
+                        Ok(json!({}))
+                    } else {
+                        Err(anyhow::anyhow!(
+                            "Turn failed during close. Check session history."
+                        ))
+                    },
+                );
+            }
         });
         return Ok(());
     }
@@ -256,6 +317,25 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?
         .block_on(serve())
+}
+// A rejected oversized request normally has its envelope before the large params.
+fn envelope_id(buf: &[u8]) -> V {
+    let head = &buf[..buf.len().min(4096)];
+    for (i, _) in head
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| **b == b',')
+        .take(12)
+    {
+        let mut obj = head[..i].to_vec();
+        obj.push(b'}');
+        if let Ok(mut v) = serde_json::from_slice::<V>(&obj)
+            && (v["id"].is_string() || v["id"].is_number())
+        {
+            return v["id"].take();
+        }
+    }
+    V::Null
 }
 async fn serve() -> Result<()> {
     let root = home()?;
@@ -292,6 +372,14 @@ async fn serve() -> Result<()> {
         (16384..=4000000).contains(&window),
         "Invalid context window"
     );
+    let output_limit = env::var("MAGPIE_MAX_TOKENS")
+        .ok()
+        .map(|s| s.parse::<u64>())
+        .transpose()?;
+    ensure!(
+        output_limit.is_none_or(|n| (1..=1_000_000).contains(&n)),
+        "Invalid MAGPIE_MAX_TOKENS"
+    );
     let db = Store::open(&root)?;
     db.db.execute(
         "CREATE TABLE IF NOT EXISTS origin(url TEXT PRIMARY KEY)",
@@ -313,6 +401,7 @@ async fn serve() -> Result<()> {
         models,
         effort,
         window,
+        output_limit,
         cache: Default::default(),
         busy: Default::default(),
         approvals: Default::default(),
@@ -339,7 +428,28 @@ async fn serve() -> Result<()> {
         {
             break;
         }
-        ensure!(buf.len() <= LIMIT as usize, "Input exceeds 32 MiB");
+        if buf.len() > LIMIT as usize {
+            if !buf.ends_with(b"\n") {
+                loop {
+                    let data = reader.fill_buf().await?;
+                    if data.is_empty() {
+                        break;
+                    }
+                    let end = data.iter().position(|b| *b == b'\n');
+                    let consumed = end.map_or(data.len(), |i| i + 1);
+                    reader.consume(consumed);
+                    if end.is_some() {
+                        break;
+                    }
+                }
+            }
+            reply(
+                envelope_id(&buf),
+                Err(anyhow::anyhow!("Input exceeds 32 MiB. No request sent.")),
+            )?;
+            buf = Vec::new();
+            continue;
+        }
         match serde_json::from_slice(&buf) {
             Ok(v) if matches!(v, V::Object(_)) => dispatch(&app, v, &mut attached)?,
             _ => send(
