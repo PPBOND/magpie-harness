@@ -198,7 +198,7 @@ pub async fn stream(
     let mut tokens = 0;
     let mut usage = V::Null;
     let mut started = false;
-    while let Some(e) = events
+    while let Some(mut e) = events
         .try_next()
         .await
         .map_err(|_| anyhow::anyhow!("Magpie stream failed; incomplete response excluded"))?
@@ -209,7 +209,6 @@ pub async fn stream(
                 ensure!(!started, "Duplicate message start");
                 started = true;
                 let u = &e["message"]["usage"];
-                usage = u.clone();
                 if std::env::var_os("MAGPIE_TIMINGS").is_some() {
                     eprintln!(
                         "magpie cache_read={} cache_write={}",
@@ -225,6 +224,7 @@ pub async fn stream(
                 .iter()
                 .map(|k| u[*k].as_u64().unwrap_or(0))
                 .sum::<u64>();
+                usage = e["message"]["usage"].take();
             }
             "content_block_start" => {
                 ensure!(

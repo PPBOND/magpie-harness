@@ -36,6 +36,7 @@ impl Active {
     }
 }
 struct App {
+    ledger: Option<turn::Ledger>,
     store: Mutex<Store>,
     gw: wire::Gateway,
     models: Vec<models::Model>,
@@ -258,6 +259,7 @@ fn dispatch(app: &Arc<App>, mut req: V, attached: &mut HashMap<String, String>) 
         let app = app.clone();
         let mut p = p;
         tokio::spawn(async move {
+            let s = Arc::new(s);
             let result = turn::prompt(&app, &s, p["prompt"].take(), rx).await;
             app.approvals
                 .lock()
@@ -400,6 +402,7 @@ async fn serve(quota: bool) -> Result<()> {
     );
     let models = models::load(&gw, &db).await?;
     let app = Arc::new(App {
+        ledger: turn::Ledger::start(),
         store: Mutex::new(db),
         gw,
         models,

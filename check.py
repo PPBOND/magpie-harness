@@ -169,7 +169,10 @@ def discovery(root,env,server):
             if not _:
                 sid=c.call("session/new",dict(cwd=str(root)))['sessionId']
                 c.prompt(sid,'not in ledger')
-                raw=(root/'counts'/(sid+'.jsonl')).read_text(encoding='utf-8')
+                path=root/'counts'/(sid+'.jsonl')
+                deadline=time.monotonic()+3
+                while (not path.exists() or not path.stat().st_size) and time.monotonic()<deadline:time.sleep(.01)
+                raw=path.read_text(encoding='utf-8')
                 assert 'not in ledger' not in raw and 'fake-key' not in raw
                 assert json.loads(raw)['input']==600 and json.loads(raw)['output']==3
             assert [v['value'] for v in next(o for o in options if o['id']=='effort')['options']]==['low','high','max']

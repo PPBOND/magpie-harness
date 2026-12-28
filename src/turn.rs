@@ -6,6 +6,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value as V, json};
+use std::sync::{Arc, mpsc};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
@@ -170,13 +171,58 @@ fn plain(blocks: &[V]) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
-// A separate, append-only usage ledger. Never include message text, tool inputs or keys.
-fn record_usage(s: &Session, reply: &wire::Reply, first: bool) {
-    use std::io::Write;
-    let Some(dir) = std::env::var_os("ARCO_MAGPIE_USAGE_DIR")
-        .map(std::path::PathBuf::from)
-        .filter(|p| p.is_absolute())
-    else {
+// Only immutable session metadata and counters cross the queue. No response body,
+// tool input or key is kept alive while waiting for disk.
+struct Reading {
+    session: Arc<Session>,
+    when: chrono::DateTime<chrono::Utc>,
+    first: bool,
+    input: u64,
+    read: u64,
+    output: u64,
+}
+pub struct Ledger {
+    tx: Option<mpsc::SyncSender<Reading>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+impl Ledger {
+    pub fn start() -> Option<Self> {
+        let dir = std::path::PathBuf::from(std::env::var_os("ARCO_MAGPIE_USAGE_DIR")?);
+        if !dir.is_absolute() {
+            return None;
+        }
+        let (tx, rx) = mpsc::sync_channel::<Reading>(256);
+        let worker=std::thread::Builder::new().name("usage-writer".into()).spawn(move||{
+            use std::io::Write;
+            if std::fs::create_dir_all(&dir).is_err(){return;}
+            let mut bytes=Vec::with_capacity(512);
+            for Reading{session:s,when,first,input,read,output} in rx {
+                let row=json!({"timestamp":when.to_rfc3339_opts(chrono::SecondsFormat::Millis,true),"model":s.model,"cwd":s.cwd,
+                    "turns":u8::from(first),"requests":1,"input":input,"cachedInput":read.min(input),"output":output,"reasoning":0});
+                bytes.clear();
+                if serde_json::to_writer(&mut bytes,&row).is_err(){continue;}
+                bytes.push(b'\n');
+                let write=std::fs::OpenOptions::new().append(true).create(true).open(dir.join(format!("{}.jsonl",s.id)))
+                    .and_then(|mut file|file.write_all(&bytes));
+                if write.is_err(){eprintln!("Could not record local usage");}
+            }
+        }).ok()?;
+        Some(Self {
+            tx: Some(tx),
+            thread: Some(worker),
+        })
+    }
+}
+impl Drop for Ledger {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(worker) = self.thread.take() {
+            let _ = worker.join();
+        }
+    }
+}
+fn record_usage(app: &App, s: &Arc<Session>, reply: &wire::Reply, first: bool) {
+    let Some(sender) = app.ledger.as_ref().and_then(|l| l.tx.as_ref()) else {
         return;
     };
     let u = &reply.usage;
@@ -207,22 +253,15 @@ fn record_usage(s: &Session, reply: &wire::Reply, first: bool) {
     if input == 0 && output == 0 {
         return;
     }
-    let row = json!({"timestamp":crate::store::now(),"model":s.model,"cwd":s.cwd,
-        "turns":u8::from(first),"requests":1,"input":input,"cachedInput":read.min(input),"output":output,"reasoning":0});
-    let write = || -> Result<()> {
-        std::fs::create_dir_all(&dir)?;
-        let mut file = std::fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(dir.join(format!("{}.jsonl", s.id)))?;
-        let mut bytes = serde_json::to_vec(&row)?;
-        bytes.push(b'\n');
-        file.write_all(&bytes)?;
-        Ok(())
-    };
-    if write().is_err() {
-        eprintln!("Could not record local usage");
-    }
+    // Best effort: a stalled filesystem must not hold up the model or cancellation.
+    let _ = sender.try_send(Reading {
+        session: Arc::clone(s),
+        when: chrono::Utc::now(),
+        first,
+        input,
+        read,
+        output,
+    });
 }
 fn request(app: &App, s: &Session, system: &str, messages: Vec<V>, summary: bool) -> V {
     let opus = s.model.contains("opus-5-6");
@@ -252,7 +291,7 @@ fn request(app: &App, s: &Session, system: &str, messages: Vec<V>, summary: bool
 }
 async fn compact(
     app: &App,
-    s: &Session,
+    s: &Arc<Session>,
     client: &anthropic::Client,
     prior: &str,
     turns: &mut Vec<(i64, Vec<V>)>,
@@ -300,7 +339,7 @@ async fn compact(
         |_| Ok(()),
     )
     .await?;
-    record_usage(s, &result, false);
+    record_usage(app, s, &result, false);
     let summary = plain(&result.blocks);
     ensure!(
         result.reason == "end_turn"
@@ -321,7 +360,7 @@ async fn compact(
 }
 async fn work(
     app: &App,
-    s: &Session,
+    s: &Arc<Session>,
     n: i64,
     input: V,
     prompt: &str,
@@ -451,7 +490,7 @@ async fn work(
         let frozen = bytes::Bytes::from(buf);
         let reply =
             wire::stream(&client, app.gw.path, frozen.clone(), |txt| text(&s.id, txt)).await?;
-        record_usage(s, &reply, step == 0);
+        record_usage(app, s, &reply, step == 0);
         if reply.tokens > 0 {
             update(
                 &s.id,
@@ -524,7 +563,7 @@ async fn work(
 }
 pub async fn prompt(
     app: &App,
-    s: &Session,
+    s: &Arc<Session>,
     parts: V,
     mut cancel: oneshot::Receiver<()>,
 ) -> Result<&'static str> {
