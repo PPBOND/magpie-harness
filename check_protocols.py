@@ -7,6 +7,7 @@ class Server(BaseHTTPRequestHandler):
     def do_POST(self):
         assert self.path == self.server.endpoint
         assert self.headers.get("authorization") == "Bearer fake-key"
+        assert self.headers.get("x-magpie-agent") == "arco-magpie"
         raw=self.rfile.read(int(self.headers["Content-Length"]))
         if self.headers.get("Content-Encoding")=="gzip": raw=gzip.decompress(raw)
         body=json.loads(raw)
@@ -39,11 +40,18 @@ class Server(BaseHTTPRequestHandler):
                 assert body['messages'][-1]['role']=='tool' and body['messages'][-1]['tool_call_id']=='tool-1'
                 chat(dict(content='pong'))
                 chat({},'stop')
+            assert body["stream_options"]["include_usage"]
+            self.wfile.write(b'data: \n\n')
+            if self.server.tail_error and not first:
+                send(dict(error=dict(message="usage unavailable")))
+            else:
+                send(dict(choices=[],usage=dict(prompt_tokens=1000,completion_tokens=7,total_tokens=1007,prompt_tokens_details=dict(cached_tokens=900))))
             self.wfile.write(b'data: [DONE]\n\n')
 
 def test(endpoint,protocol):
     with tempfile.TemporaryDirectory() as d, ThreadingHTTPServer(('127.0.0.1',0),Server) as server:
         server.calls=0
+        server.tail_error=protocol=='auto' and endpoint.endswith('completions')
         server.endpoint=endpoint
         threading.Thread(target=server.serve_forever,daemon=True).start()
         env={k:v for k,v in os.environ.items() if not k.startswith(('ANTHROPIC_','MAGPIE_','ARCO_'))}
@@ -55,6 +63,7 @@ def test(endpoint,protocol):
             sid=c.call("session/new",dict(cwd=d))['sessionId']
             c.prompt(sid,"list")
             assert c.text()=='pong' and server.calls==2 and not c.asks
+            assert [e['used'] for e in c.events if e['sessionUpdate']=='usage_update']==[18 if endpoint.endswith('responses') else 1007]*(1 if server.tail_error else 2)
             c.prompt(sid,"truncated",fail=True)
             assert server.calls==3
         finally:

@@ -16,6 +16,7 @@ pub struct Gateway {
     pub path: &'static str,
     pub key: String,
     pub(crate) http: reqwest::Client,
+    unsupported: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
 }
 impl Gateway {
     pub fn new(endpoint: String, key: String) -> Result<Self> {
@@ -61,29 +62,60 @@ impl Gateway {
             path,
             key,
             http,
+            unsupported: Default::default(),
         })
     }
-    pub fn client(&self, id: &str, cache: Cache) -> Result<Client> {
+    pub fn client(
+        &self,
+        id: &str,
+        cache: Cache,
+        store: Option<std::sync::Arc<std::sync::Mutex<crate::store::Store>>>,
+    ) -> Result<Client> {
         ensure!(
             !self.key.is_empty(),
             "Set MAGPIE_KEY_FILE or MAGPIE_API_KEY and restart the harness"
         );
         let scope = Uuid::parse_str(id)?.simple().to_string();
+        let sid = id.to_owned();
+        let unsupported = self.unsupported.clone();
         let http = self.http.clone();
-        let transport = client_fn(move |req, options| async move {
+        let transport = client_fn(move |mut req, options| async move {
+            // The gateway attributes usage before decoding the body. The client's
+            // identity must not change when a conversation crosses the DCZ threshold.
+            let headers = req.headers_mut();
+            headers.insert(
+                http::header::USER_AGENT,
+                http::HeaderValue::from_static("magpie/arco-harness"),
+            );
+            headers.insert(
+                "x-magpie-agent",
+                http::HeaderValue::from_static("arco-magpie"),
+            );
             let Some(raw) = req.body().as_bytes().filter(|b| b.len() >= 16384).cloned() else {
                 return HttpClient::send(&http, req, options).await;
             };
             let (parts, _) = req.into_parts();
-            let mut full = false;
+            let mut retry: Option<Packed> = None;
             loop {
                 let started = std::time::Instant::now();
                 let (data, dict, id) = (raw.clone(), cache.clone(), scope.clone());
-                let mut packet =
-                    tokio::task::spawn_blocking(move || Packed::pack(data, id, dict, full))
-                        .await
-                        .map_err(|_| TransportError::other("compression task stopped"))?
-                        .map_err(|_| TransportError::other("compression failed"))?;
+                let fallback = retry.take();
+                let disabled = unsupported
+                    .lock()
+                    .unwrap()
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(60));
+                let mut packet = tokio::task::spawn_blocking(move || {
+                    if disabled {
+                        Packed::plain_gzip(&data)
+                    } else if let Some(packet) = fallback {
+                        packet.fallback(&data)
+                    } else {
+                        Packed::pack(data, id, dict, false)
+                    }
+                })
+                .await
+                .map_err(|_| TransportError::other("compression task stopped"))?
+                .map_err(|_| TransportError::other("compression failed"))?;
                 let sent = packet.bytes.len();
                 let encode_us = started.elapsed().as_micros();
                 let mut upload = Request::from_parts(
@@ -116,7 +148,24 @@ impl Gateway {
                         || res.status() == 415)
                 {
                     cache.lock().unwrap().forget(&scope);
-                    full = true;
+                    if res.status() == 415 {
+                        *unsupported.lock().unwrap() = Some(std::time::Instant::now());
+                    }
+                    if let (Some(db), Some(sum)) = (&store, packet.base) {
+                        if db
+                            .lock()
+                            .unwrap()
+                            .db
+                            .execute(
+                                "DELETE FROM hints WHERE sid=?1 AND sha=?2",
+                                rusqlite::params![sid, &sum[..]],
+                            )
+                            .is_err()
+                        {
+                            eprintln!("Could not retire stale upload hint");
+                        }
+                    }
+                    retry = Some(packet);
                     continue;
                 }
                 if res.status().is_success() {
@@ -148,11 +197,6 @@ pub async fn stream(
     body: bytes::Bytes,
     mut delta: impl FnMut(&str) -> Result<()>,
 ) -> Result<Reply> {
-    let body = if path == "/v1/messages" {
-        body
-    } else {
-        crate::openai::encode(path, &body)?
-    };
     let response: anthropic::ApiResponse<EventStream<V>> = client
         .post(path)
         .body("application/json", body)

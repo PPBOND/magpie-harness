@@ -53,11 +53,13 @@ impl Store {
  CREATE TABLE IF NOT EXISTS prefixes(sid TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,digest BLOB NOT NULL);
  CREATE TABLE IF NOT EXISTS projection(n INTEGER PRIMARY KEY REFERENCES turns(n) ON DELETE CASCADE,body TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS pending_results(turn INTEGER REFERENCES turns(n) ON DELETE CASCADE,idx INTEGER,result TEXT,PRIMARY KEY(turn,idx));
+ CREATE TABLE IF NOT EXISTS staged_pairs(turn INTEGER REFERENCES turns(n) ON DELETE CASCADE,idx INTEGER,body TEXT NOT NULL,PRIMARY KEY(turn,idx));
  CREATE VIRTUAL TABLE IF NOT EXISTS texts USING fts5(body,tokenize='trigram');
  CREATE TRIGGER IF NOT EXISTS forget_text AFTER DELETE ON turns BEGIN DELETE FROM texts WHERE rowid=old.n; END;
  CREATE TABLE IF NOT EXISTS hints(sid TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,bytes INTEGER,sha BLOB,stamp INTEGER);
  CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY AUTOINCREMENT,cwd TEXT NOT NULL,body TEXT NOT NULL,UNIQUE(cwd,body));
  CREATE TABLE IF NOT EXISTS checkpoints(sid TEXT REFERENCES sessions(id) ON DELETE CASCADE,upto INTEGER NOT NULL,body TEXT NOT NULL,PRIMARY KEY(sid,upto));
+ CREATE TABLE IF NOT EXISTS summary_drafts(sid TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,consumed INTEGER NOT NULL,digest BLOB NOT NULL,body TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS actions(id INTEGER PRIMARY KEY,turn INTEGER REFERENCES turns(n) ON DELETE CASCADE,name TEXT NOT NULL,state TEXT NOT NULL);
  CREATE INDEX IF NOT EXISTS by_turn ON actions(turn);")?;
         Ok(Self {
@@ -127,12 +129,29 @@ impl Store {
     // Keep the unresolved batch durable before the first effect. A crash must not
     // turn a missing response into permission to repeat the operation.
     pub fn stage(&self, n: i64, answer: &[V]) -> Result<()> {
+        ensure!(
+            answer.len() >= 2 && answer.len().is_multiple_of(2),
+            "Invalid tool batch"
+        );
+        let split = answer.len() - 2;
         let tx = self.db.unchecked_transaction()?;
+        // Archive just the preceding complete pair. The pending tail and
+        // its overlay are replaced in the same transaction as the archive.
+        if split > 0 {
+            tx.execute(
+                "INSERT INTO staged_pairs VALUES(?1,?2,?3)",
+                params![
+                    n,
+                    i64::try_from(split / 2 - 1)?,
+                    serde_json::to_string(&answer[split - 2..split])?
+                ],
+            )?;
+        }
         tx.execute("DELETE FROM pending_results WHERE turn=?", [n])?;
         ensure!(
             tx.execute(
                 "UPDATE turns SET answer=?1 WHERE n=?2 AND state='pending'",
-                params![serde_json::to_string(answer)?, n]
+                params![serde_json::to_string(&answer[split..])?, n]
             )? == 1,
             "Stale batch"
         );
@@ -149,6 +168,7 @@ impl Store {
     ) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;
         tx.execute("DELETE FROM pending_results WHERE turn=?", [n])?;
+        tx.execute("DELETE FROM staged_pairs WHERE turn=?", [n])?;
         ensure!(
             tx.execute(
                 "UPDATE turns SET answer=?1,state=?2 WHERE n=?3 AND state='pending'",
@@ -156,7 +176,7 @@ impl Store {
             )? == 1,
             "Stale turn"
         );
-        if state == "ok" {
+        if matches!(state, "ok" | "partial") && usage > 0 {
             tx.execute(
                 "INSERT OR REPLACE INTO usage SELECT sid,?1 FROM turns WHERE n=?2",
                 params![i64::try_from(usage)?, n],
@@ -192,7 +212,21 @@ impl Store {
             .query_map([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for (n, raw) in batches {
-            let mut answer: Vec<V> = serde_json::from_str(&raw)?;
+            let mut answer = Vec::new();
+            let mut pairs = self
+                .db
+                .prepare("SELECT idx,body FROM staged_pairs WHERE turn=? ORDER BY idx")?;
+            let mut saved = pairs.query([n])?;
+            while let Some(row) = saved.next()? {
+                ensure!(
+                    row.get::<_, i64>(0)? == i64::try_from(answer.len() / 2)?,
+                    "Incomplete tool history"
+                );
+                let pair: [V; 2] = serde_json::from_slice(row.get_ref(1)?.as_bytes()?)?;
+                answer.extend(pair);
+            }
+            drop(saved);
+            answer.extend(serde_json::from_str::<Vec<V>>(&raw)?);
             let results = answer.last_mut().context("Empty tool batch")?["content"]
                 .as_array_mut()
                 .context("Missing results")?;

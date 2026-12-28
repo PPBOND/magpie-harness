@@ -2,6 +2,12 @@ use super::*;
 #[path = "bench.rs"]
 mod bench;
 use std::io::Read;
+#[test]
+fn pre_boot_hint_never_panics() {
+    let now = Instant::now();
+    assert_eq!(confirmation_time(now, 0), Some(now));
+    assert_eq!(confirmation_time(now, u64::MAX), None);
+}
 fn body(n: usize, mut seed: u64) -> Bytes {
     let mut v = Vec::with_capacity(n);
     for _ in 0..n {
@@ -87,4 +93,49 @@ fn compare_long_image_and_diverged_history() {
         new.bytes.len()
     );
     assert!(new.bytes.len() < old.bytes.len() / 100);
+}
+
+#[test]
+fn exact_branch_beats_short_head_and_miss_reuses_index() {
+    let a = body(6 * MIB, 17);
+    let cache = Cache::default();
+    save(&cache, a.clone());
+    save(&cache, a.slice(..MIN));
+    let packed = Packed::pack(a.clone(), "s".into(), cache, false).unwrap();
+    verify(&packed, &a, &a);
+    assert!(packed.bytes.len() < 1024);
+    let next = packed.next.as_ref().unwrap();
+    let anchor = next.anchors.values().next().unwrap() as *const u32;
+    let retry = packed.fallback(&a).unwrap();
+    verify(&retry, &[], &a);
+    assert_eq!(
+        anchor,
+        retry.next.unwrap().anchors.values().next().unwrap() as *const u32
+    );
+}
+
+#[test]
+fn replace_append_only_after_ack() {
+    let cache = Cache::default();
+    let mut raw = body(512 * 1024, 91).to_vec();
+    raw.extend_from_slice(b"]}");
+    save(&cache, Bytes::copy_from_slice(&raw));
+    for _ in 0..6 {
+        let old = raw.clone();
+        raw.truncate(raw.len() - 2);
+        raw.extend_from_slice(b",{\"role\":\"user\"}]}");
+        let p = Packed::pack(
+            Bytes::copy_from_slice(&raw),
+            "s".into(),
+            cache.clone(),
+            false,
+        )
+        .unwrap();
+        verify(&p, &old, &raw);
+        assert_eq!(cache.lock().unwrap().0[0].body.as_ref(), old.as_slice());
+        let mut h = http::HeaderMap::new();
+        h.insert("x-magpie-kept-body", field(&Sha256::digest(&raw).into()));
+        p.confirm(&h, &cache);
+        assert_eq!(cache.lock().unwrap().0.len(), 1);
+    }
 }

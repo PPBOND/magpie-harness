@@ -217,7 +217,9 @@ fn perform(s: &Session, name: &str, input: &V) -> Result<String> {
             };
             let (old, new) = (normalize(old), normalize(new));
             ensure!(
-                original.matches(&old).count() == 1,
+                original
+                    .find(&old)
+                    .is_some_and(|at| original.rfind(&old) == Some(at)),
                 "old_text must match exactly once"
             );
             let perms = p.metadata()?.permissions();
@@ -318,20 +320,22 @@ pub async fn run(app: &App, s: &Session, n: i64, block: &V, set: &mcp::Toolset) 
     };
     let result = if allowed {
         tokio::task::yield_now().await;
-        ensure!(
-            app.busy
-                .lock()
-                .unwrap()
-                .get(&s.id)
-                .is_some_and(|turn| turn.cancel.is_some()),
-            "Turn stopped before execution"
-        );
+        // Mode changes take store before busy. Linearize admission with them,
+        // but never hold either lock during filesystem work.
         let id = {
             let db = app.store.lock().unwrap();
-            db.db.execute(
-                "INSERT INTO actions(turn,name,state) VALUES(?1,?2,'started')",
-                rusqlite::params![n, title],
+            let busy = app.busy.lock().unwrap();
+            ensure!(
+                busy.get(&s.id).is_some_and(|turn| turn.cancel.is_some()),
+                "Turn stopped before execution"
+            );
+            let admitted = db.db.execute(
+                "INSERT INTO actions(turn,name,state)
+                 SELECT n,?2,'started' FROM turns LEFT JOIN permissions USING(sid)
+                 WHERE n=?1 AND sid=?3 AND state='pending' AND coalesce(mode,'auto')=?4",
+                rusqlite::params![n, title, s.id, s.mode],
             )?;
+            ensure!(admitted == 1, "Tool permission changed before execution");
             db.db.last_insert_rowid()
         };
         let res = match external {

@@ -6,11 +6,17 @@ Use Python 3.12 for the optional integration test. `python check.py` starts an i
 
 ## Why these choices
 
+Run `python check.py --cache-prefix` to check the model-visible prefix across a tool follow-up, the compression threshold, dictionary miss and restart. A transport dictionary reduces bytes sent. The separate prompt cache is measured from gateway input usage as total cache reads divided by total reads, writes and uncached input. Compare cold starts separately with matched workloads.
+
 Run `python check.py --discovery` for an isolated catalogue, quota and cache check. Only an explicit MAGPIE_MODELS override suppresses discovery on a cold start with a configured key.
 
 Run `python check.py --recovery` for interrupted file edits, durable restart and replay, newline preservation and closing a live session. A new tool batch is journaled before dispatch. Each result is persisted separately until the batch is committed. An interrupted batch is context for the next prompt and cannot trigger an automatic retry.
 
-Run `python check_protocols.py` for local Chat Completions and Responses round trips with synthetic SSE, tool calls, endpoint selection and truncated responses. All protocols share the SDK transport and compression cache. Only Messages restores a dictionary from a saved transcript across processes. Chat Completions uses token usage when the gateway reports it by the finish event.
+Run `python check_protocols.py` for local Chat Completions and Responses round trips with synthetic SSE, tool calls, endpoint selection and truncated responses. All protocols share the SDK transport and compression cache. Only Messages restores a dictionary from a saved transcript across processes. Chat Completions requests usage and allows up to 500 ms for a final usage chunk. Missing counts leave previously known context usage intact.
+
+Run `python check.py --continuity` with a disposable profile to verify draft recovery after a failed summary, image retention, an oversized tool batch, a gateway dictionary miss and a crash during tool approval. Completed tool pairs are staged incrementally until the final answer is committed. Finish in-flight turns before switching versions. Older builds cannot reconstruct an unfinished multi-batch turn written by this build.
+
+Confirmed strict appends supersede their previous snapshot. Divergent candidates remain eligible within the existing bounds. A rejected dictionary retires its matching saved hint. A 415 pauses dictionary uploads to that gateway for 60 seconds. Successful gzip fallback after an explicit miss can reuse the already computed index.
 
 Run `python check_mcp.py` for session MCP servers over stdio and HTTP: approvals per mode, cancellation, a changed tool list, unavailable servers, hidden credentials and processes that end with the session, the harness or its crash. It also covers separate profiles.
 

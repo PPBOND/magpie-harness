@@ -45,7 +45,7 @@ impl Active {
 }
 struct App {
     ledger: Option<turn::Ledger>,
-    store: Mutex<Store>,
+    store: Arc<Mutex<Store>>,
     gw: wire::Gateway,
     models: Vec<models::Model>,
     effort: String,
@@ -474,7 +474,7 @@ async fn serve(quota: bool) -> Result<()> {
     let models = models::load(&gw, &db).await?;
     let app = Arc::new(App {
         ledger: turn::Ledger::start(),
-        store: Mutex::new(db),
+        store: Arc::new(Mutex::new(db)),
         gw,
         models,
         effort,

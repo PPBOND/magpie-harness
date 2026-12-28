@@ -24,6 +24,8 @@ class Mock(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(dict(data=data)).encode())
     def do_POST(self):
         assert self.path=="/v1/messages"
+        if getattr(self.server,"capture",False):
+            self.server.attribution.append((self.headers.get("User-Agent"),self.headers.get("X-Magpie-Agent")))
         assert self.headers.get("authorization")=="Bearer fake-key"
         raw=self.rfile.read(int(self.headers["Content-Length"]))
         enc=self.headers.get("content-encoding")
@@ -45,7 +47,7 @@ class Mock(BaseHTTPRequestHandler):
             self.send_response(429);self.end_headers();return
         self.send_response(200)
         self.send_header("Content-Type","text/event-stream")
-        if self.headers.get("X-Magpie-Keep-Body"):
+        if self.headers.get("X-Magpie-Keep-Body") and not getattr(self.server,"skip_ack",False):
             import base64,hashlib
             self.send_header('x-magpie-kept-body',':'+base64.b64encode(hashlib.sha256(raw).digest()).decode()+':')
         self.end_headers()
@@ -58,7 +60,30 @@ class Mock(BaseHTTPRequestHandler):
             return
         if q=="delay":time.sleep(5);return
         if q=="partial":return
-        if q=="crlf":
+        if q=="multi stage" or (isinstance(last,list) and last[0].get("tool_use_id")=="first-read"):
+            writing=q!="multi stage"
+            block=dict(type="tool_use",id="second-edit" if writing else "first-read",
+                name="edit_file" if writing else "read_file",
+                input=dict(path="untouched.txt",old_text="",new_text="bad") if writing else dict(path="proof.txt"))
+            e("content_block_start",index=0,content_block=block)
+            reason="tool_use"
+        elif q=="large results":
+            for i in range(2):
+                e('content_block_start',index=i,content_block={"type":"tool_use","id":"read"+str(i),"name":"read_file","input":{"path":f"part{i}.txt"}})
+                e('content_block_stop',index=i)
+            e('message_delta',delta={"stop_reason":"tool_use"},usage={"output_tokens":5})
+            e('message_stop')
+            return
+        elif "tools" not in req and getattr(self.server,"fail_summary",False):
+            self.server.fail_summary-=1
+            if self.server.fail_summary==0:return
+            e("content_block_start",index=0,content_block={"type":"text","text":"checkpoint"})
+            reason="end_turn"
+        elif q=="overlap":
+            e("content_block_start",index=0,content_block=dict(type="tool_use",id="replace",name="edit_file",
+                input=dict(path="overlap.txt",old_text="aa",new_text="x")))
+            reason="tool_use"
+        elif q=="crlf":
             e('content_block_start',index=0,content_block={"type":"tool_use","id":"crlf","name":"edit_file","input":{}})
             args=json.dumps(dict(path="lines.txt",old_text="one\ntwo",new_text="a\nb"))
             e('content_block_delta',index=0,delta={"type":"input_json_delta","partial_json":args})
@@ -123,6 +148,33 @@ class Harness:
         self.p.stdin.close();self.p.wait(timeout=6)
         assert self.p.returncode==0
 
+def cache_prefix(root,env,server):
+    server.capture=True
+    server.attribution=[]
+    c=Harness(root,env)
+    sid=c.call("session/new",dict(cwd=str(root)))["sessionId"]
+    try:
+        c.prompt(sid,'first')
+        assert encodings==[None]
+        c.prompt(sid,'tool:list_files:.')
+        assert len(requests)==3
+        c.prompt(sid,'body grows '+('x'*18000))
+        assert encodings[-1]=='gzip'
+        c.prompt(sid,'follow up')
+        assert encodings[-2:]==['dcz','gzip']
+        c.close()
+        c=Harness(root,env)
+        c.call('session/resume',dict(sessionId=sid,cwd=str(root)))
+        c.prompt(sid,'resumed')
+        assert encodings[-2:]==['dcz','gzip']
+        for earlier,later in zip(requests,requests[1:]):
+            assert earlier['messages']==later['messages'][:len(earlier['messages'])]
+            assert {k:v for k,v in earlier.items() if k!='messages'}=={k:v for k,v in later.items() if k!='messages'}
+        assert len(server.attribution)==len(encodings)
+        assert set(server.attribution)=={('magpie/arco-harness','arco-magpie')},server.attribution
+        print('PASS stable model prefix and attribution through tool use, identity, gzip, DCZ miss and restart')
+    finally:c.close()
+
 def recovery(root,env,server):
     a=root/'work';a.mkdir()
     c=Harness(root,env)
@@ -155,6 +207,85 @@ def recovery(root,env,server):
     assert replies[rid]['stopReason']=='cancelled' and replies[rid+1]=={}
     c.close()
     print('PASS durable interrupted edit, no implicit replay, LF/CRLF, close in flight')
+
+def continuity(root,env,server):
+    env=dict(env,MAGPIE_CONTEXT_WINDOW="16384")
+    db_path=Path(env['ARCO_MAGPIE_HOME'])/'history.sqlite3'
+    for i in range(2):
+        (root/f"part{i}.txt").write_text(f"HEAD{i}"+'中'*9800+f"TAIL{i}",encoding='utf8')
+    c=Harness(root,env)
+    try:
+        s=c.call('session/new',dict(cwd=str(root)))['sessionId']
+        err=c.prompt(s,'large results',fail=True)
+        assert '/compact' in err['message'] and len(requests)==1
+        server.fail_summary=2
+        c.prompt(s,'/compact',fail=True)
+        first_piece=requests[-2]['messages'][0]['content']
+        assert any(e['sessionUpdate']=='agent_thought_chunk' for e in c.events)
+        db=sqlite3.connect(db_path)
+        try:
+            assert db.execute('select count(*) from checkpoints').fetchone()==(0,)
+            assert db.execute('select count(*) from summary_drafts').fetchone()==(1,)
+            def transcript():
+                return db.execute("select answer from turns where sid=? and state='partial'",(s,)).fetchone()[0]
+            original=transcript()
+            pair=json.loads(original)
+            assert [x['id'] for x in pair[0]['content']]==[x['tool_use_id'] for x in pair[1]['content']]==['read0','read1']
+            c.close()
+            c=Harness(root,env)
+            c.call('session/resume',dict(cwd=str(root),sessionId=s))
+            first=len(requests)
+            c.prompt(s,'/compact')
+            assert 'Checkpoint saved' in c.text() and transcript()==original
+            pieces=[r['messages'][0]['content'] for r in requests[first:]]
+            assert first_piece not in pieces and first_piece.count('中')>0
+            assert len(pieces)>0 and sum(p.count('中') for p in [first_piece]+pieces)==19600
+            assert db.execute('select count(*) from checkpoints').fetchone()==(1,)
+            assert db.execute('select count(*) from summary_drafts').fetchone()==(0,)
+            c.prompt(s,'next')
+            assert 'checkpoint' in requests[-1]['system'] and len(requests[-1]['messages'])==1
+        finally:db.close()
+        image_sid=c.call('session/new',dict(cwd=str(root)))['sessionId']
+        c.prompt(image_sid,'earlier')
+        pixels='A'*65536
+        c.call('session/prompt',dict(sessionId=image_sid,prompt=[dict(type='image',mimeType='image/png',data=pixels)]))
+        c.prompt(image_sid,'/compact')
+        c.prompt(image_sid,'after image')
+        assert requests[-1]['messages'][0]['content'][0]['source']['data']==pixels
+        print('PASS resumed summary and retained latest image bytes')
+        s=c.call('session/new',dict(cwd=str(root)))['sessionId']
+        c.prompt(s,'x'*18000)
+        server.skip_ack=True
+        start=len(encodings)
+        c.prompt(s,'miss')
+        c.prompt(s,'follow up')
+        c.close()
+        c=Harness(root,env)
+        c.call('session/resume',dict(cwd=str(root),sessionId=s))
+        c.prompt(s,'resume')
+        assert encodings[start:]==['dcz','gzip','gzip','gzip'],encodings[start:]
+        (root/'proof.txt').write_text("retained result",encoding="utf8")
+        s=c.call('session/new',dict(cwd=str(root)))['sessionId']
+        c.send(dict(id=900,method='session/prompt',params=dict(sessionId=s,prompt=[dict(type='text',text='multi stage')])))
+        for _ in range(20):
+            event=c.out.get(timeout=5)
+            if event.get('method')=='session/request_permission': break
+        else:raise AssertionError('approval missing')
+        c.p.kill()
+        c.p.wait(timeout=5)
+        c=Harness(root,env)
+        before=len(requests)
+        c.call('session/resume',dict(cwd=str(root),sessionId=s))
+        assert len(requests)==before and not (root/'untouched.txt').exists()
+        c.prompt(s,'continue')
+        history=requests[-1]['messages']
+        assert [history[i]['content'][0]['tool_use_id'] for i in (2,4)]==['first-read','second-edit']
+        assert 'retained result' in history[2]['content'][0]['content']
+        assert history[4]['content'][0]['is_error'] and not c.asks
+        assert not (root/'untouched.txt').exists()
+        print("PASS crash during second batch approval, no tool replay")
+        print("PASS oversize recovery, failed checkpoint atomicity, paired tools, stale hint after restart")
+    finally: c.close()
 
 def discovery(root,env,server):
     env['ARCO_MAGPIE_USAGE_DIR']=str(root/'counts')
@@ -223,6 +354,23 @@ def permissions(root,env):
     assert mode(resume())=='full-access'
     assert mode(choose("auto"))=="auto"
     tool("read_file",outside,False)
+    overlap=workspace/'overlap.txt'
+    overlap.write_text('aaa')
+    c.prompt(sid,'overlap',allow=True)
+    assert overlap.read_text()=='aaa' and requests[-1]['messages'][-1]['content'][0]['is_error']
+    c.send(dict(id=800,method='session/prompt',params=dict(sessionId=sid,prompt=[dict(type='text',text='tool:edit_file:late.txt')])))
+    for _ in range(16):
+        approval=c.out.get(timeout=5)
+        if approval.get('method')=='session/request_permission':break
+    else:raise AssertionError('missing request')
+    c.send(dict(id=801,method='session/set_config_option',params=dict(sessionId=sid,configId='mode',value='read-only')))
+    c.send(dict(id=approval['id'],result={'outcome':dict(outcome='selected',optionId='allow')}))
+    responses={}
+    while len(responses)<2:
+        r=c.out.get(timeout=5)
+        if r.get('id') in (800,801):responses[r['id']]=r['result']
+    assert responses[800]['stopReason']=='cancelled' and mode(responses[801])=='read-only'
+    assert not (workspace/'late.txt').exists()
     c.close()
     print("PASS permissions, scoped defaults, approval, absolute and relative local paths, restart, downgrade")
 
@@ -333,7 +481,11 @@ if __name__=="__main__":
             server=ThreadingHTTPServer(('127.0.0.1',0),Mock)
             threading.Thread(target=server.serve_forever,daemon=True).start()
             env.update(MAGPIE_BASE_URL='http://127.0.0.1:'+str(server.server_port),MAGPIE_API_KEY='fake-key')
-            if '--discovery' in sys.argv:
+            if '--cache-prefix' in sys.argv:
+                cache_prefix(root,env,server)
+            elif '--continuity' in sys.argv:
+                continuity(root,env,server)
+            elif '--discovery' in sys.argv:
                 discovery(root,env,server)
             elif '--recovery' in sys.argv:
                 recovery(root,env,server)

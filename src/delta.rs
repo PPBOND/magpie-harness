@@ -28,11 +28,11 @@ pub struct Dict {
 #[derive(Default)]
 pub struct Pool(VecDeque<std::sync::Arc<Dict>>);
 impl Pool {
-    pub fn latest(&self, scope: &str) -> Option<(usize, [u8; 32])> {
+    pub fn latest(&self, scope: &str) -> Option<(usize, [u8; 32], Instant)> {
         self.0
             .iter()
             .find(|d| d.scope == scope && d.at.elapsed() < Duration::from_secs(3600))
-            .map(|d| (d.body.len(), d.sum))
+            .map(|d| (d.body.len(), d.sum, d.at))
     }
     pub fn forget(&mut self, key: &str) {
         self.0.retain(|d| d.scope != key)
@@ -41,14 +41,14 @@ impl Pool {
         self.0
             .retain(|d| d.at.elapsed() < Duration::from_secs(3600))
     }
-    fn keep(&mut self, d: Dict) {
+    fn keep(&mut self, d: Dict, superseded: Option<[u8; 32]>) {
         self.expire();
         let mut old = 0;
         self.0.retain(|e| {
             if e.scope != d.scope {
                 return true;
             }
-            if e.sum == d.sum {
+            if e.sum == d.sum || Some(e.sum) == superseded {
                 return false;
             }
             old += 1;
@@ -64,6 +64,10 @@ impl Pool {
 }
 pub type Cache = std::sync::Arc<std::sync::Mutex<Pool>>;
 
+fn confirmation_time(now: Instant, age: u64) -> Option<Instant> {
+    now.checked_sub(Duration::from_secs(age))
+}
+
 // A confirmed earlier request is a prefix of this transcript plus the JSON terminator.
 // A new model, changed notes or a new checkpoint invalidate this shortcut by digest.
 pub fn recover(cache: &Cache, scope: &str, history: &[u8], hint: (usize, Vec<u8>, u64)) -> bool {
@@ -71,6 +75,10 @@ pub fn recover(cache: &Cache, scope: &str, history: &[u8], hint: (usize, Vec<u8>
     if !(MIN..=MAX).contains(&n) || n - 2 > history.len() || age >= 3600 {
         return false;
     }
+    // A persisted hint can predate the current boot's monotonic clock.
+    let Some(confirmed) = confirmation_time(Instant::now(), age) else {
+        return false;
+    };
     let mut data = Vec::with_capacity(n);
     data.extend_from_slice(&history[..n - 2]);
     data.extend_from_slice(b"]}");
@@ -78,8 +86,8 @@ pub fn recover(cache: &Cache, scope: &str, history: &[u8], hint: (usize, Vec<u8>
     if d.sum.as_slice() != sum {
         return false;
     }
-    d.at -= Duration::from_secs(age);
-    cache.lock().unwrap().keep(d);
+    d.at = confirmed;
+    cache.lock().unwrap().keep(d, None);
     true
 }
 #[cfg(test)]
@@ -274,6 +282,8 @@ pub struct Packed {
     pub bytes: Vec<u8>,
     pub previous: Option<HeaderValue>,
     next: Option<Dict>,
+    replaced: Option<[u8; 32]>,
+    pub base: Option<[u8; 32]>,
 }
 impl Packed {
     pub fn pack(raw: Bytes, scope: String, cache: Cache, full: bool) -> io::Result<Self> {
@@ -296,22 +306,28 @@ impl Packed {
                 head.filter(|d| raw.len() >= d.body.len() && common >= split(d.body.len()));
             let cur = Dict::build(scope, raw.clone(), reusable.map(|d| d.as_ref()));
             if !full {
-                let best = reusable.or_else(|| {
-                    candidates
-                        .iter()
-                        .rev()
-                        .filter_map(|d| {
-                            let score = cur
-                                .anchors
-                                .keys()
-                                .filter(|k| d.anchors.contains_key(*k))
-                                .count();
-                            (score >= 4 || d.body.get(..1024) == raw.get(..1024))
-                                .then_some((score, d))
-                        })
-                        .max_by_key(|v| v.0)
-                        .map(|v| v.1)
-                });
+                // A restored branch can exactly match a non-head entry even
+                // when the head is a short prefix. Reuse the computed digest.
+                let best = candidates
+                    .iter()
+                    .find(|d| d.body.len() == raw.len() && d.sum == cur.sum)
+                    .or(reusable)
+                    .or_else(|| {
+                        candidates
+                            .iter()
+                            .rev()
+                            .filter_map(|d| {
+                                let score = cur
+                                    .anchors
+                                    .keys()
+                                    .filter(|k| d.anchors.contains_key(*k))
+                                    .count();
+                                (score >= 4 || d.body.get(..1024) == raw.get(..1024))
+                                    .then_some((score, d))
+                            })
+                            .max_by_key(|v| v.0)
+                            .map(|v| v.1)
+                    });
                 if let Some(base) = best {
                     let equal = if head.is_some_and(|h| std::sync::Arc::ptr_eq(h, base)) {
                         common
@@ -323,6 +339,12 @@ impl Packed {
                         return Ok(Self {
                             bytes,
                             previous: Some(field(&base.sum)),
+                            base: Some(base.sum),
+                            replaced: (raw.len() > base.body.len()
+                                && base.body.ends_with(b"]}")
+                                && equal >= base.body.len() - 2
+                                && raw[base.body.len() - 2] == b',')
+                                .then_some(base.sum),
                             next: Some(cur),
                         });
                     }
@@ -330,13 +352,24 @@ impl Packed {
             }
             next = Some(cur)
         }
+        Self::gzip(&raw, next)
+    }
+    fn gzip(raw: &[u8], next: Option<Dict>) -> io::Result<Self> {
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        gz.write_all(&raw)?;
+        gz.write_all(raw)?;
         Ok(Self {
             bytes: gz.finish()?,
             previous: None,
+            base: None,
+            replaced: None,
             next,
         })
+    }
+    pub fn fallback(self, raw: &[u8]) -> io::Result<Self> {
+        Self::gzip(raw, self.next)
+    }
+    pub fn plain_gzip(raw: &[u8]) -> io::Result<Self> {
+        Self::gzip(raw, None)
     }
     pub fn headers(&self, h: &mut http::HeaderMap) {
         h.remove("content-length");
@@ -349,11 +382,6 @@ impl Packed {
             }),
         );
         if let Some(d) = &self.next {
-            h.insert(
-                "user-agent",
-                HeaderValue::from_static("magpie/arco-harness"),
-            );
-            h.insert("x-magpie-agent", HeaderValue::from_static("arco-magpie"));
             h.insert("x-magpie-keep-body", HeaderValue::from_static("dcz"));
             h.insert(
                 "x-magpie-dict-session",
@@ -366,10 +394,11 @@ impl Packed {
         }
     }
     pub fn confirm(self, h: &http::HeaderMap, cache: &Cache) {
-        if let Some(d) = self.next
+        if let Some(mut d) = self.next
             && h.get("x-magpie-kept-body") == Some(&field(&d.sum))
         {
-            cache.lock().unwrap().keep(d)
+            d.at = Instant::now();
+            cache.lock().unwrap().keep(d, self.replaced)
         }
     }
 }

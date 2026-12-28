@@ -5,13 +5,17 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value as V, json};
 use std::collections::BTreeMap;
 
-pub fn encode(path: &str, raw: &[u8]) -> Result<bytes::Bytes> {
+// Keep the input array last and open, just like Messages. Follow-up calls
+// can append only the new tool pair without parsing the entire transcript.
+pub fn encode(path: &str, raw: &[u8]) -> Result<Vec<u8>> {
     let responses = path == "/v1/responses";
     let mut src: V = serde_json::from_slice(raw)?;
     let mut req = json!({"model":src["model"].take(),"stream":true});
     let mut messages = Vec::new();
     if responses {
         req["store"] = json!(false);
+    } else {
+        req["stream_options"] = json!({"include_usage":true});
     }
     if let Some(system) = src["system"].as_str() {
         if responses {
@@ -40,7 +44,36 @@ pub fn encode(path: &str, raw: &[u8]) -> Result<bytes::Bytes> {
         }).collect();
         req["tools"] = V::Array(tools);
     }
-    for msg in src["messages"].as_array_mut().context("Missing messages")? {
+    convert(
+        responses,
+        src["messages"].as_array_mut().context("Missing messages")?,
+        &mut messages,
+    )?;
+    ensure!(!messages.is_empty(), "Empty converted messages");
+    let mut buf = serde_json::to_vec(&req)?;
+    buf.pop();
+    buf.extend_from_slice(if responses {
+        b",\"input\":"
+    } else {
+        b",\"messages\":"
+    });
+    serde_json::to_writer(&mut buf, &messages)?;
+    buf.pop();
+    Ok(buf)
+}
+
+pub fn tool_tail(path: &str, pair: &[V]) -> Result<Vec<u8>> {
+    let mut messages = Vec::new();
+    convert(path == "/v1/responses", &mut pair.to_vec(), &mut messages)?;
+    let mut out = serde_json::to_vec(&messages)?;
+    ensure!(out.len() > 2, "Empty tool batch");
+    out[0] = b',';
+    out.pop();
+    Ok(out)
+}
+
+fn convert(responses: bool, input: &mut [V], messages: &mut Vec<V>) -> Result<()> {
+    for msg in input {
         let role = msg["role"].take();
         if msg["content"].is_string() {
             messages.push(json!({"role":role,"content":msg["content"].take()}));
@@ -91,8 +124,7 @@ pub fn encode(path: &str, raw: &[u8]) -> Result<bytes::Bytes> {
             messages.push(message);
         }
     }
-    req[if responses { "input" } else { "messages" }] = V::Array(messages);
-    Ok(serde_json::to_vec(&req)?.into())
+    Ok(())
 }
 
 #[derive(Default)]
@@ -198,6 +230,33 @@ pub async fn receive(
                 Some("stop") if calls.is_empty() => (),
                 Some("tool_calls") if !calls.is_empty() => (),
                 _ => bail!("Incomplete or unsupported chat completion"),
+            }
+            // Usage often follows the final choice in a separate chunk. Its
+            // absence must not discard a completed reply or delay tools indefinitely.
+            if tokens == 0 {
+                let tail = async {
+                    while let Ok(Some(event)) = events.try_next().await {
+                        let data = event.data().trim();
+                        if data.is_empty() {
+                            continue;
+                        }
+                        if data == "[DONE]" {
+                            break;
+                        }
+                        let Ok(mut chunk) = serde_json::from_str::<V>(data) else {
+                            break;
+                        };
+                        if chunk.get("error").is_some_and(|e| !e.is_null()) {
+                            break;
+                        }
+                        if let Some(n) = chunk["usage"]["total_tokens"].as_u64() {
+                            usage = chunk["usage"].take();
+                            tokens = n;
+                            break;
+                        }
+                    }
+                };
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(500), tail).await;
             }
         }
         let mut blocks = vec![];
