@@ -32,8 +32,8 @@ const CALL: Duration = Duration::from_secs(600);
 const MAX_SERVERS: usize = 64;
 const MAX_RESULT: usize = 100_000;
 const MAX_TEXT: usize = 8_000;
-/// OpenAI endpoints reject a request with more than 128 tools. Reserve room for the four built-ins.
-const MAX_OPENAI: usize = 124;
+/// OpenAI endpoints reject a request with more than 128 tools. Reserve room for the built-ins.
+const MAX_OPENAI: usize = 128 - crate::tools::MAX_BUILTINS;
 /// Settings of this process, the gateway key among them, that a server has no business with.
 const PRIVATE: [&str; 2] = ["MAGPIE_", "ARCO_MAGPIE_"];
 
@@ -485,8 +485,8 @@ impl Drop for Running {
 }
 
 impl Tool {
-    /// The result as text, and whether the tool says that it failed.
-    pub async fn call(&self, input: &V) -> Result<(String, bool)> {
+    /// A text result or content blocks, and whether the tool says that it failed.
+    pub async fn call(&self, input: &V) -> Result<(V, bool)> {
         let args = input.as_object().context("Expected tool arguments")?;
         let params = CallToolRequestParams::new(self.name.clone()).with_arguments(args.clone());
         let request = ClientRequest::CallToolRequest(CallToolRequest::new(params));
@@ -502,47 +502,98 @@ impl Tool {
     }
 }
 
-fn result(answer: &V) -> Result<(String, bool)> {
+fn result(answer: &V) -> Result<(V, bool)> {
     ensure!(
         answer["resultType"] != "input_required",
         "The tool asks for input, which this harness cannot give"
     );
-    let mut parts = Vec::new();
+    let mut content = Vec::new();
+    let mut text = String::new();
+    let mut text_budget = MAX_RESULT;
+    let mut image_budget = crate::images::MAX_ENCODED;
     for block in answer["content"].as_array().into_iter().flatten() {
-        parts.push(match block["type"].as_str().unwrap_or("") {
-            "text" => block["text"].as_str().unwrap_or("").to_owned(),
-            "resource" => match block["resource"]["text"].as_str() {
-                Some(text) => text.to_owned(),
-                None => format!(
-                    "[Binary resource omitted: {}]",
-                    block["resource"]["uri"].as_str().unwrap_or("")
+        let image = match block["type"].as_str() {
+            Some("image") => Some((&block["mimeType"], &block["data"])),
+            Some("resource")
+                if block["resource"]["mimeType"]
+                    .as_str()
+                    .is_some_and(|mime| mime.starts_with("image/")) =>
+            {
+                Some((&block["resource"]["mimeType"], &block["resource"]["blob"]))
+            }
+            _ => None,
+        };
+        let part = if let Some((mime, data)) = image {
+            if let (Some(mime), Some(data)) = (mime.as_str(), data.as_str())
+                && data.len() <= image_budget
+                && let Ok(block) = crate::images::block(mime, data)
+            {
+                image_budget -= data.len();
+                if !text.trim().is_empty() {
+                    content.push(json!({"type":"text","text":text}));
+                }
+                text.clear();
+                content.push(block);
+                continue;
+            }
+            "[Unsupported, invalid, or oversized image omitted]".into()
+        } else {
+            match block["type"].as_str().unwrap_or("") {
+                "text" => block["text"].as_str().unwrap_or("").to_owned(),
+                "resource" => match block["resource"]["text"].as_str() {
+                    Some(text) => text.to_owned(),
+                    None => format!(
+                        "[Binary resource omitted: {}]",
+                        block["resource"]["uri"].as_str().unwrap_or("")
+                    ),
+                },
+                "resource_link" => format!(
+                    "[Resource: {}] {}",
+                    block["name"].as_str().unwrap_or(""),
+                    block["uri"].as_str().unwrap_or("")
                 ),
-            },
-            "resource_link" => format!(
-                "[Resource: {}] {}",
-                block["name"].as_str().unwrap_or(""),
-                block["uri"].as_str().unwrap_or("")
-            ),
-            kind => format!(
-                "[{kind} omitted: {}]",
-                block["mimeType"].as_str().unwrap_or("unknown type")
-            ),
-        });
+                kind => format!(
+                    "[{kind} omitted: {}]",
+                    block["mimeType"].as_str().unwrap_or("unknown type")
+                ),
+            }
+        };
+        if text_budget == 0 {
+            continue;
+        }
+        if !text.is_empty() {
+            text.push('\n');
+            text_budget -= 1;
+        }
+        if part.len() > text_budget {
+            text.push_str(&part[..part.floor_char_boundary(text_budget)]);
+            text.push_str("\n[text truncated]");
+            text_budget = 0;
+        } else {
+            text.push_str(&part);
+            text_budget -= part.len();
+        }
     }
-    let mut text = parts.join("\n");
-    if text.trim().is_empty() {
+    if text.trim().is_empty() && content.is_empty() {
         // An empty result is refused by some endpoints.
         text = match answer.get("structuredContent") {
             Some(value) if !value.is_null() => value.to_string(),
             _ => "(no output)".into(),
         };
+        if text.len() > MAX_RESULT {
+            text.truncate(text.floor_char_boundary(MAX_RESULT));
+            text.push_str("\n[text truncated]");
+        }
     }
-    if text.len() > MAX_RESULT {
-        let total = text.len();
-        text.truncate(text.floor_char_boundary(MAX_RESULT));
-        text.push_str(&format!("\n[truncated: {total} bytes in all]"));
-    }
-    Ok((text, answer["isError"] == true))
+    let content = if content.is_empty() {
+        V::from(text)
+    } else {
+        if !text.trim().is_empty() {
+            content.push(json!({"type":"text","text":text}));
+        }
+        V::Array(content)
+    };
+    Ok((content, answer["isError"] == true))
 }
 
 #[cfg(test)]
@@ -576,17 +627,23 @@ mod tests {
         );
     }
     #[test]
-    fn results_become_text() {
-        let (text, failed) = result(
+    fn results_keep_text_and_images() {
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+        let (content, failed) = result(
             &json!({"isError":true,"content":[{"type":"text","text":"a"},
-            {"type":"image","mimeType":"image/png","data":"AA=="}]}),
+            {"type":"image","mimeType":"image/png","data":png}]}),
         )
         .unwrap();
         assert!(failed);
-        assert_eq!(text, "a\n[image omitted: image/png]");
+        assert_eq!(content[0]["text"], "a");
+        assert_eq!(content[1]["source"]["data"], png);
+        let invalid =
+            result(&json!({"content":[{"type":"image","mimeType":"image/png","data":"AA=="}]}))
+                .unwrap();
+        assert!(invalid.0.as_str().unwrap().contains("image omitted"));
         assert_eq!(result(&json!({"content":[]})).unwrap().0, "(no output)");
         let long = json!({"content":[{"type":"text","text":"文".repeat(MAX_RESULT)}]});
-        assert!(result(&long).unwrap().0.len() < MAX_RESULT + 100);
+        assert!(result(&long).unwrap().0.as_str().unwrap().len() < MAX_RESULT + 100);
         assert!(result(&json!({"resultType":"input_required"})).is_err());
     }
     #[test]

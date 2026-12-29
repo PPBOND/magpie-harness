@@ -1,11 +1,15 @@
 """Black-box checks for the actual Windows binary. No real profiles, network or key by default."""
-import sys, os, time, json, subprocess, tempfile, threading, queue, sqlite3, gzip
+import sys, os, time, json, subprocess, tempfile, threading, queue, sqlite3, gzip, base64, struct, zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 exe=Path(os.environ.get("HARNESS_EXE", "target/release/arco-magpie.exe")).resolve()
 requests=[]
 encodings=[]
+def png_chunk(kind,data):
+    return struct.pack('>I',len(data))+kind+data+struct.pack('>I',zlib.crc32(kind+data))
+PNG=base64.b64encode(b'\x89PNG\r\n\x1a\n'+png_chunk(b'IHDR',struct.pack('>IIBBBBB',1,1,8,2,0,0,0))
+                     +png_chunk(b'IDAT',zlib.compress(b'\0\xff\0\0'))+png_chunk(b'IEND',b'')).decode('ascii')
 class Mock(BaseHTTPRequestHandler):
     def log_message(self,*args): pass
     def do_GET(self):
@@ -90,6 +94,10 @@ class Mock(BaseHTTPRequestHandler):
             args=json.dumps(dict(path="lines.txt",old_text="one\ntwo",new_text="a\nb"))
             e('content_block_delta',index=0,delta={"type":"input_json_delta","partial_json":args})
             reason="tool_use"
+        elif q.startswith("builtin:"):
+            tool=json.loads(q[len("builtin:"):])
+            e('content_block_start',index=0,content_block=dict(type='tool_use',id='builtin',**tool))
+            reason='tool_use'
         elif q.startswith("ps:"):
             input=json.loads(q[3:])
             e('content_block_start',index=0,content_block=dict(type='tool_use',id='ps',name='powershell',input=input))
@@ -137,6 +145,8 @@ class Harness:
             if r is None:raise RuntimeError("unexpected exit "+str(self.p.poll()))
             if r.get("method")=="session/request_permission":
                 self.asks+=1
+                if r['params']['toolCall']['title'].startswith('Computer Use'):
+                    assert [o['kind'] for o in r['params']['options']]==['allow_once','reject_once']
                 self.send(dict(id=r["id"],result={"outcome":{"outcome":"selected","optionId":allow if isinstance(allow,str) else "allow" if allow else "deny"}}))
             elif r.get("method")=="session/update":self.events.append(r['params']['update'])
             else:
@@ -253,7 +263,8 @@ def continuity(root,env,server):
         finally:db.close()
         image_sid=c.call('session/new',dict(cwd=str(root)))['sessionId']
         c.prompt(image_sid,'earlier')
-        pixels='A'*65536
+        raw=base64.b64decode(PNG)
+        pixels=base64.b64encode(raw[:-12]+png_chunk(b'tEXt',b'note\0'+b'A'*49152)+raw[-12:]).decode()
         c.call('session/prompt',dict(sessionId=image_sid,prompt=[dict(type='image',mimeType='image/png',data=pixels)]))
         c.prompt(image_sid,'/compact')
         c.prompt(image_sid,'after image')
@@ -376,14 +387,144 @@ def permissions(root,env):
     else:raise AssertionError('missing request')
     c.send(dict(id=801,method='session/set_config_option',params=dict(sessionId=sid,configId='mode',value='read-only')))
     c.send(dict(id=approval['id'],result={'outcome':dict(outcome='selected',optionId='allow')}))
-    responses={}
+    responses={}; updates=[]
     while len(responses)<2:
         r=c.out.get(timeout=5)
+        if r.get('method')=='session/update':updates.append(r['params']['update'])
         if r.get('id') in (800,801):responses[r['id']]=r['result']
-    assert responses[800]['stopReason']=='cancelled' and mode(responses[801])=='read-only'
+    assert responses[800]['stopReason']=='end_turn' and mode(responses[801])=='read-only'
     assert not (workspace/'late.txt').exists()
+    assert dict(requestId=approval['id'],approved=False) in [u.get('_meta',{}).get('arco.dev/permissionResolution') for u in updates]
+    assert requests[-1]['messages'][-1]['content'][0]['is_error']
+
+    choose('auto')
+    c.send(dict(id=802,method='session/prompt',params=dict(sessionId=sid,prompt=[dict(type='text',text='tool:edit_file:released.txt')])))
+    for _ in range(16):
+        approval=c.out.get(timeout=5)
+        if approval.get('method')=='session/request_permission':break
+    else:raise AssertionError('missing request before switching to Full Access')
+    c.send(dict(id=803,method='session/set_config_option',params=dict(sessionId=sid,configId='mode',value='full-access')))
+    c.send(dict(id=approval['id'],result={'outcome':dict(outcome='selected',optionId='deny')}))
+    responses={}; updates=[]
+    while len(responses)<2:
+        r=c.out.get(timeout=5)
+        assert r.get('method')!='session/request_permission',r
+        if r.get('method')=='session/update':updates.append(r['params']['update'])
+        if r.get('id')==803:
+            receipts=[u.get('_meta',{}).get('arco.dev/permissionResolution') for u in updates]
+            assert dict(requestId=approval['id'],approved=True) in receipts, 'live mode acknowledged before retiring the old card'
+        if r.get('id') in (802,803):responses[r['id']]=r['result']
+    assert responses[802]['stopReason']=='end_turn' and mode(responses[803])=='full-access'
+    assert (workspace/'released.txt').read_text()=='sample'
+    assert [u['_meta']['arco.dev/permissionResolution'] for u in updates if 'arco.dev/permissionResolution' in u.get('_meta',{})]==[dict(requestId=approval['id'],approved=True)]
+    assert not requests[-1]['messages'][-1]['content'][0]['is_error']
+    for value in ('accept-edits','cancel'):
+        choose('auto')
+        target=workspace/(value+'.txt')
+        c.send(dict(id=804,method='session/prompt',params=dict(sessionId=sid,prompt=[dict(type='text',text='tool:edit_file:'+target.name)])))
+        while True:
+            approval=c.out.get(timeout=5)
+            if approval.get('method')=='session/request_permission':break
+        if value=='cancel':
+            c.send(dict(method='session/cancel',params=dict(sessionId=sid)))
+        else:
+            c.send(dict(id=805,method='session/set_config_option',params=dict(sessionId=sid,configId='mode',value=value)))
+        c.send(dict(id=approval['id'],result={'outcome':dict(outcome='selected',optionId='always')}))
+        receipts=[]; replies={}
+        while 804 not in replies or (value!='cancel' and 805 not in replies):
+            r=c.out.get(timeout=5)
+            assert r.get('method')!='session/request_permission'
+            receipt=r.get('params',{}).get('update',{}).get('_meta',{}).get('arco.dev/permissionResolution')
+            if receipt:receipts.append(receipt)
+            if r.get('id') in (804,805):replies[r['id']]=r['result']
+        assert receipts==[dict(requestId=approval['id'],approved=value!='cancel')]
+        assert replies[804]['stopReason']==('cancelled' if value=='cancel' else 'end_turn')
+        if 805 in replies:assert mode(replies[805])==value
+        assert target.exists()==(value!='cancel')
+    tool('edit_file','no-stale-grant.txt',False,1)
+    # Both modes ask for desktop input. A reply to the old card cannot answer the new one.
+    invalid='builtin:'+json.dumps(dict(name='computer_use',input=dict(action='press',key='invalid-key')))
+    c.send(dict(id=806,method='session/prompt',params=dict(sessionId=sid,prompt=[dict(type='text',text=invalid)])))
+    cards=[]; replies={}; receipts=[]
+    while len(replies)<2:
+        r=c.out.get(timeout=5)
+        if r.get('method')=='session/request_permission':
+            cards.append(r['id'])
+            if len(cards)==1:
+                c.send(dict(id=807,method='session/set_config_option',params=dict(sessionId=sid,configId='mode',value='accept-edits')))
+            else:
+                assert len(cards)==2 and cards[0]!=cards[1]
+                assert receipts==[dict(requestId=cards[0],approved=False)]
+                for request,choice in zip(cards,['allow','deny']):
+                    c.send(dict(id=request,result={'outcome':dict(outcome='selected',optionId=choice)}))
+        if r.get('id') in (806,807):replies[r['id']]=r['result']
+        receipt=r.get('params',{}).get('update',{}).get('_meta',{}).get('arco.dev/permissionResolution')
+        if receipt:receipts.append(receipt)
+    assert len(cards)==2 and mode(replies[807])=='accept-edits'
+    assert replies[806]['stopReason']=='end_turn'
+    assert 'Permission denied' in requests[-1]['messages'][-1]['content'][0]['content']
     c.close()
-    print("PASS permissions, scoped defaults, approval, absolute and relative local paths, restart, downgrade")
+    print("PASS permissions, local paths, restart, live downgrade, automatic approval and stale replies")
+
+def images(root,env):
+    workspace=root/'project'; workspace.mkdir()
+    (workspace/'picture.png').write_bytes(base64.b64decode(PNG))
+    c=Harness(root,env)
+    try:
+        sid=c.call('session/new',dict(cwd=str(workspace)))['sessionId']
+        c.call('session/prompt',dict(sessionId=sid,prompt=[dict(type='image',mimeType='image/png',data=PNG)]))
+        assert requests[-1]['messages'][-1]['content'][0]['source']['data']==PNG
+        for mime, data in [('image/jpeg',PNG),('image/png','AA==')]:
+            before=len(requests)
+            c.call('session/prompt',dict(sessionId=sid,prompt=[dict(type='image',mimeType=mime,data=data)]),fail=True)
+            assert len(requests)==before
+        c.prompt(sid,'tool:read_file:'+str(workspace/'picture.png'))
+        result=requests[-1]['messages'][-1]['content'][0]
+        assert not result['is_error'] and result['content'][0]['source']['data']==PNG
+        def tool_images(events):
+            return [entry['content']['data'] for e in events if e['sessionUpdate']=='tool_call_update'
+                    for entry in e['content'] if entry['content']['type']=='image']
+        assert tool_images(c.events)==[PNG]
+        c.call('session/load',dict(sessionId=sid,cwd=str(workspace)))
+        assert tool_images(c.events)==[PNG]
+        for prefix in ('BMARK','P1 test','GIF89a text'):
+            (workspace/'plain.txt').write_text(prefix,encoding='utf8')
+            c.prompt(sid,'tool:read_file:plain.txt')
+            result=requests[-1]['messages'][-1]['content'][0]
+            assert result['content']=='1: '+prefix+'\n',result
+        for offset in (8190,8191,8192):
+            line='a'*(offset-6)+'文'
+            (workspace/'main.txt').write_bytes(('BMARK\n'+line+'\n').encode('utf8'))
+            c.prompt(sid,'tool:read_file:main.txt')
+            result=requests[-1]['messages'][-1]['content'][0]
+            assert result['content']=='1: BMARK\n2: '+line+'\n',offset
+        bmp=b'BM'+struct.pack('<IHHI',58,0,0,54)+struct.pack('<IiiHHIIiiII',40,1,1,1,24,0,4,0,0,0,0)+b'\x00\x00\xff\x00'
+        (workspace/'picture.bmp').write_bytes(bmp)
+        c.prompt(sid,'tool:read_file:picture.bmp')
+        converted=requests[-1]['messages'][-1]['content'][0]['content'][0]['source']
+        assert converted['media_type']=='image/png' and base64.b64decode(converted['data']).startswith(b'\x89PNG\r\n\x1a\n')
+        prompt='builtin:'+json.dumps(dict(name='computer_use',input=dict(action='press',key='invalid-key')))
+        c.call('session/set_config_option',dict(sessionId=sid,configId='mode',value='read-only'))
+        c.prompt(sid,prompt)
+        assert c.asks==0 and 'Permission denied' in requests[-1]['messages'][-1]['content'][0]['content']
+        assert 'computer_use' not in [t['name'] for t in requests[-1]['tools']]
+        c.call('session/set_config_option',dict(sessionId=sid,configId='mode',value='auto'))
+        c.prompt(sid,prompt,allow=True)
+        assert c.asks==1 and 'Unsupported key name' in requests[-1]['messages'][-1]['content'][0]['content']
+        c.call('session/set_config_option',dict(sessionId=sid,configId='mode',value='accept-edits'))
+        c.prompt(sid,prompt,allow='always')
+        assert c.asks==2 and 'Permission denied' in requests[-1]['messages'][-1]['content'][0]['content']
+        c.prompt(sid,prompt,allow=False)
+        assert c.asks==3 and 'Permission denied' in requests[-1]['messages'][-1]['content'][0]['content']
+        c.call('session/set_config_option',dict(sessionId=sid,configId='mode',value='full-access'))
+        c.prompt(sid,prompt)
+        assert c.asks==3 and 'Unsupported key name' in requests[-1]['messages'][-1]['content'][0]['content']
+        c.prompt(sid,'/compact')
+        summary_request=json.dumps(requests[-1]['messages'])
+        assert 'Image retained in local history' in summary_request and PNG not in summary_request
+    finally:
+        c.close()
+    print('PASS attached and local images through Messages and ACP replay; desktop tools respect mode')
 
 def powershell(root,env):
     workspace=root/'project';workspace.mkdir()
@@ -432,6 +573,87 @@ def powershell(root,env):
         c.close()
     print('PASS PowerShell permissions, same-command grant, runtime, cwd, exit code, output bound, timeout and descendant cancellation')
 
+def file_tools(root,env):
+    workspace=root/'project'; workspace.mkdir()
+    src=workspace/'src'; src.mkdir()
+    (workspace/'.gitignore').write_text('ignored.txt\n',encoding='utf-8')
+    (src/'ignored.txt').write_text('NEEDLE ignored',encoding='utf-8')
+    (src/'a.txt').write_text('before\nNEEDLE 12\nafter\n',encoding='utf-8')
+    (src/'a.rs').write_text('NEEDLE other extension',encoding='utf-8')
+    (src/'.env.test').write_text('NEEDLE protected name',encoding='utf-8')
+    credential=src/'custom-token.txt'; credential.write_text('fake-key',encoding='utf-8')
+    (src/'alias.txt').hardlink_to(credential)
+    env['MAGPIE_KEY_FILE']=str(credential)
+    outside=root/'outside'; outside.mkdir()
+    (outside/'outside.txt').write_text('NEEDLE outside',encoding='utf-8')
+    try:
+        (src/'linked').symlink_to(outside,target_is_directory=True)
+    except OSError:
+        if os.name!='nt': raise
+        junction_env=dict(os.environ,TEST_LINK=str(src/'linked'),TEST_TARGET=str(outside))
+        subprocess.run(['pwsh.exe','-NoProfile','-NonInteractive','-Command',
+                        'New-Item -ItemType Junction -Path $env:TEST_LINK -Target $env:TEST_TARGET -ErrorAction Stop | Out-Null'],
+                       env=junction_env,check=True,timeout=10)
+    c=Harness(root,env)
+    sid=c.call('session/new',dict(cwd=str(workspace)))['sessionId']
+    def mode(value):
+        c.call('session/set_config_option',dict(sessionId=sid,configId='mode',value=value))
+    def use(name,input,ok=True,asks=0,allow=False):
+        before=c.asks
+        c.prompt(sid,'builtin:'+json.dumps(dict(name=name,input=input)),allow=allow)
+        result=requests[-1]['messages'][-1]['content'][0]
+        assert result['is_error'] != ok and c.asks-before==asks,(name,result,c.asks-before)
+        return result['content']
+    try:
+        use('read_file',dict(path='src/alias.txt'),ok=False)
+        listing=use('list_files',dict(path='src')).splitlines()
+        assert 'a.txt' in listing and not {'alias.txt','custom-token.txt','linked','.env.test'}.intersection(listing),listing
+        found=use('find',dict(pattern='*.txt'))
+        assert found.strip()=='src/a.txt',found
+        assert use('find',dict(pattern='src/**/*.txt',limit=1)).startswith('src/a.txt\n[Result limit'),found
+        hits=use('grep',dict(pattern='needle',literal=True,ignoreCase=True,glob='src/**/*.txt',context=1))
+        assert hits.splitlines()==['src/a.txt-1- before','src/a.txt:2: NEEDLE 12','src/a.txt-3- after'],hits
+        assert use('grep',dict(pattern='fake-key'))=='No matches.'
+        assert 'a.txt:2: NEEDLE 12' in use('grep',dict(path='src/a.txt',pattern=r'NEEDLE\s+\d+'))
+        assert 'Outside workspace' in use('grep',dict(path='../outside',pattern='NEEDLE'),ok=False)
+        assert use('read_file',dict(path='src/a.txt',start=2,limit=1)).startswith('2: NEEDLE 12\n[truncated')
+
+        target=workspace/'new'/'deep'/'file.txt'
+        scope=str(target.relative_to(workspace))
+        use('write_file',dict(path=scope,content='alpha\r\nbeta\r\n'),ok=False,asks=1)
+        assert not target.parent.exists()
+        use('write_file',dict(path=scope,content='alpha\r\nbeta\r\n'),asks=1,allow='always')
+        assert target.read_bytes()==b'alpha\r\nbeta\r\n'
+        use('edit_file',dict(path=scope,edits=[dict(old_text='beta',new_text='second'),dict(old_text='alpha',new_text='first')]))
+        assert target.read_bytes()==b'first\r\nsecond\r\n'
+        overlap=use('edit_file',dict(path=scope,edits=[dict(old_text='first',new_text='x'),dict(old_text='first\nsecond',new_text='y')]),ok=False)
+        assert 'overlap' in overlap and target.read_bytes()==b'first\r\nsecond\r\n'
+        use('write_file',dict(path=scope,content='complete\n'))
+        assert target.read_bytes()==b'complete\n'
+        use('write_file',dict(path='src/.env.test',content='blocked'),ok=False)
+        assert (src/'.env.test').read_text(encoding='utf-8')=='NEEDLE protected name'
+
+        mode('read-only')
+        assert use('find',dict(pattern='*.rs')).strip()=='src/a.rs'
+        use('write_file',dict(path=scope,content='blocked'),ok=False)
+        assert target.read_bytes()==b'complete\n'
+        mode('accept-edits')
+        use('write_file',dict(path='src/alias.txt',content='blocked'),ok=False)
+        use('edit_file',dict(path='src/alias.txt',old_text='fake-key',new_text='blocked'),ok=False)
+        use('write_file',dict(path='src/linked/blocked.txt',content='blocked'),ok=False)
+        use('write_file',dict(path='bad/nul.txt',content='blocked'),ok=False)
+        use('write_file',dict(path='bad/test.txt',content='a\0b'),ok=False)
+        assert not (workspace/'bad').exists() and not (outside/'blocked.txt').exists()
+        assert (src/'alias.txt').samefile(credential) and credential.read_text()=='fake-key'
+        use('write_file',dict(path=scope,content='accepted'))
+        assert target.read_bytes()==b'accepted'
+        mode('full-access')
+        assert 'outside.txt:1: NEEDLE outside' in use('grep',dict(path=str(outside),pattern='NEEDLE'))
+        use('write_file',dict(path=str(credential),content='blocked'),ok=False)
+    finally:
+        c.close()
+    print('PASS find and grep path and ignore rules, write approvals, read-only, full access and batch edits')
+
 def test(root,env):
     a=root/'a';b=root/'b';a.mkdir();b.mkdir()
     c=Harness(root,env)
@@ -446,7 +668,7 @@ def test(root,env):
     assert c.text()=="pong" and "Cargo" in requests[-1]["system"]
     sample=next(e["_meta"]["arco.dev/outputSpeed"] for e in c.events if e["sessionUpdate"]=="usage_update")
     assert sample["tokens"]==2 and sample["basis"]=="counterWindow" and sample["elapsedMicros"]>0
-    c.call("session/prompt",dict(sessionId=s,prompt=[{"type":"text","text":"中文历史测试"},{"type":"image","mimeType":"image/png","data":"aGVsbG8="}]))
+    c.call("session/prompt",dict(sessionId=s,prompt=[{"type":"text","text":"中文历史测试"},{"type":"image","mimeType":"image/png","data":PNG}]))
     assert requests[-1]["messages"][-1]["content"][1]["source"]["media_type"]=="image/png"
     c.prompt(s,"/history 中文历史");assert "No matches" not in c.text()
     x=new(b);c.prompt(x,"project two")
@@ -556,6 +778,10 @@ if __name__=="__main__":
                 permissions(root,env)
             elif '--powershell' in sys.argv:
                 powershell(root,env)
+            elif '--file-tools' in sys.argv:
+                file_tools(root,env)
+            elif '--images' in sys.argv:
+                images(root,env)
             else:
                 test(root,env)
             server.shutdown()

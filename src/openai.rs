@@ -72,6 +72,15 @@ pub fn tool_tail(path: &str, pair: &[V]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+fn image_content(responses: bool, block: &V) -> Result<V> {
+    let url = crate::images::data_url(block)?;
+    Ok(if responses {
+        json!({"type":"input_image","image_url":url,"detail":"auto"})
+    } else {
+        json!({"type":"image_url","image_url":{"url":url}})
+    })
+}
+
 fn convert(responses: bool, input: &mut [V], messages: &mut Vec<V>) -> Result<()> {
     for msg in input {
         let role = msg["role"].take();
@@ -84,18 +93,38 @@ fn convert(responses: bool, input: &mut [V], messages: &mut Vec<V>) -> Result<()
         for b in msg["content"].as_array_mut().context("Missing content")? {
             match b["type"].as_str().unwrap_or("") {
                 "text" => content.push(json!({"type":if !responses {"text"} else if role=="assistant" {"output_text"} else {"input_text"},"text":b["text"].take()})),
-                "image" => {
-                    let src=&b["source"];
-                    let url=format!("data:{};base64,{}",src["media_type"].as_str().context("Image type")?,src["data"].as_str().context("Image data")?);
-                    content.push(if responses {json!({"type":"input_image","image_url":url})} else {json!({"type":"image_url","image_url":{"url":url}})});
-                }
+                "image" => content.push(image_content(responses, b)?),
                 "tool_use" => {
                     let args=serde_json::to_string(&b["input"])?;
                     calls.push(if responses {json!({"type":"function_call","call_id":b["id"],"name":b["name"],"arguments":args})}
                         else {json!({"type":"function","id":b["id"],"function":{"name":b["name"],"arguments":args}})});
                 }
-                "tool_result" => messages.push(if responses {json!({"type":"function_call_output","call_id":b["tool_use_id"],"output":b["content"].take()})}
-                    else {json!({"role":"tool","tool_call_id":b["tool_use_id"],"content":b["content"].take()})}),
+                "tool_result" => {
+                    let call = b["tool_use_id"].take();
+                    let result = b["content"].take();
+                    if responses {
+                        let output = if let Some(parts) = result.as_array() {
+                            V::Array(parts.iter().map(|part| {
+                                if part["type"] == "image" { image_content(true, part) }
+                                else { Ok(json!({"type":"input_text","text":part["text"]})) }
+                            }).collect::<Result<_>>()?)
+                        } else { result };
+                        messages.push(json!({"type":"function_call_output","call_id":call,"output":output}));
+                    } else {
+                        let output = if let Some(parts) = result.as_array() {
+                            let mut text = parts.iter().filter_map(|part| part["text"].as_str()).collect::<Vec<_>>().join("\n");
+                            let mut pictures = parts.iter().filter(|part| part["type"] == "image").peekable();
+                            if pictures.peek().is_some() {
+                                // Chat tool messages take text. Send their images after the tool batch.
+                                text.push_str("\n[Image in the following message]");
+                                content.push(json!({"type":"text","text":format!("Image from tool call {call}")}));
+                                for image in pictures { content.push(image_content(false, image)?); }
+                            }
+                            V::from(text)
+                        } else { result };
+                        messages.push(json!({"role":"tool","tool_call_id":call,"content":output}));
+                    }
+                }
                 "thinking"|"redacted_thinking"=>(),
                 _=>bail!("Unsupported content for OpenAI protocol"),
             }

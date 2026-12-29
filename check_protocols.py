@@ -1,6 +1,6 @@
 """Run synthetic stream and tool round trips with an isolated ACP harness."""
-from check import Harness, ThreadingHTTPServer, BaseHTTPRequestHandler, Path
-import gzip, json, os, tempfile, threading
+from check import Harness, ThreadingHTTPServer, BaseHTTPRequestHandler, Path, PNG
+import base64, gzip, json, os, tempfile, threading
 
 class Server(BaseHTTPRequestHandler):
     def log_message(self,*args): pass
@@ -22,22 +22,28 @@ class Server(BaseHTTPRequestHandler):
             return
         if self.path.endswith("responses"):
             assert body['store'] is False and body['tools'][0]['name']=='list_files'
+            assert {'find','grep','write_file'} <= {tool['name'] for tool in body['tools']}
             if first:
-                output=[dict(type='function_call',name='list_files',call_id='tool-1',arguments='{"path":"."}')]
+                assert body['input'][-1]['content'][-1]['image_url'].endswith(PNG)
+                output=[dict(type='function_call',name='read_file',call_id='tool-1',arguments='{"path":"picture.png"}')]
             else:
                 assert body['input'][-1]['type']=='function_call_output' and body['input'][-1]['call_id']=='tool-1'
+                assert body['input'][-1]['output'][0]['image_url'].endswith(PNG)
                 send(dict(type="response.output_text.delta",delta="pong"))
                 output=[dict(type="message",content=[dict(type="output_text",text="pong")])]
             send(dict(type='response.completed',response=dict(status='completed',output=output,usage=dict(total_tokens=18,output_tokens=4))))
         else:
             assert body['tools'][0]['function']['name']=='list_files'
+            assert {'find','grep','write_file'} <= {tool['function']['name'] for tool in body['tools']}
             def chat(delta,stop=None):
                 send(dict(choices=[dict(index=0,delta=delta,finish_reason=stop)]))
             if first:
-                chat(dict(tool_calls=[dict(index=0,id='tool-1',function=dict(name='list_files',arguments='{"path":'))]))
-                chat(dict(tool_calls=[dict(index=0,function=dict(arguments='"."}'))]),"tool_calls")
+                assert body['messages'][-1]['content'][-1]['image_url']['url'].endswith(PNG)
+                chat(dict(tool_calls=[dict(index=0,id='tool-1',function=dict(name='read_file',arguments='{"path":'))]))
+                chat(dict(tool_calls=[dict(index=0,function=dict(arguments='"picture.png"}'))]),"tool_calls")
             else:
-                assert body['messages'][-1]['role']=='tool' and body['messages'][-1]['tool_call_id']=='tool-1'
+                assert body['messages'][-2]['role']=='tool' and body['messages'][-2]['tool_call_id']=='tool-1'
+                assert body['messages'][-1]['role']=='user' and body['messages'][-1]['content'][-1]['image_url']['url'].endswith(PNG)
                 chat(dict(content='pong'))
                 chat({},'stop')
             assert body["stream_options"]["include_usage"]
@@ -61,7 +67,8 @@ def test(endpoint,protocol):
         c=Harness(Path(d),env)
         try:
             sid=c.call("session/new",dict(cwd=d))['sessionId']
-            c.prompt(sid,"list")
+            (Path(d)/'picture.png').write_bytes(base64.b64decode(PNG))
+            c.call('session/prompt',dict(sessionId=sid,prompt=[dict(type='image',mimeType='image/png',data=PNG)]))
             assert c.text()=='pong' and server.calls==2 and not c.asks
             assert [e['used'] for e in c.events if e['sessionUpdate']=='usage_update']==[18 if endpoint.endswith('responses') else 1007]*(1 if server.tail_error else 2)
             speeds=[e['_meta']['arco.dev/outputSpeed'] for e in c.events if 'arco.dev/outputSpeed' in e.get('_meta',{})]

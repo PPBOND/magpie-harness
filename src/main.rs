@@ -1,7 +1,10 @@
+mod computer;
 mod delta;
+mod images;
 mod mcp;
 mod models;
 mod openai;
+mod search;
 mod store;
 mod terminal;
 mod tools;
@@ -20,12 +23,16 @@ use std::{
 use store::{Session, Store, project};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
-    sync::oneshot,
+    sync::{oneshot, watch},
 };
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_MODEL: &str = "claude/claude-opus-5-6";
 const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
-type Approvals = Mutex<HashMap<String, (String, oneshot::Sender<Grant>)>>;
+struct Approval {
+    id: String,
+    workspace_edit: bool,
+    reply: oneshot::Sender<Grant>,
+}
 #[derive(Clone, Copy, PartialEq)]
 enum Grant {
     Deny,
@@ -36,12 +43,30 @@ enum Grant {
 struct Active {
     cancel: Option<oneshot::Sender<()>>,
     closing: Vec<V>,
+    mode: watch::Sender<String>,
+    // The turn runs its tools serially, so only one can wait for input.
+    approval: Option<Approval>,
 }
 impl Active {
-    fn stop(&mut self) {
+    fn retire_approval(&mut self, session: &str, mode: Option<&str>) -> Result<()> {
+        if let Some(approval) = self.approval.take() {
+            let approved = mode == Some("full-access")
+                || (mode == Some("accept-edits") && approval.workspace_edit);
+            // Retire the card on the wire before acknowledging the mode change.
+            update(
+                session,
+                json!({"sessionUpdate":"session_info_update","_meta":{
+                    "arco.dev/permissionResolution":{"requestId":approval.id,"approved":approved}
+                }}),
+            )?;
+        }
+        Ok(())
+    }
+    fn stop(&mut self, session: &str) -> Result<()> {
         if let Some(tx) = self.cancel.take() {
             let _ = tx.send(());
         }
+        self.retire_approval(session, None)
     }
 }
 struct App {
@@ -54,7 +79,6 @@ struct App {
     output_limit: Option<u64>,
     cache: delta::Cache,
     busy: Mutex<HashMap<String, Active>>,
-    approvals: Approvals,
     /// The MCP servers of each attached session that has any.
     mcp: Mutex<HashMap<String, Arc<mcp::Servers>>>,
     /// Tools and exact commands the user always allows, by attached session.
@@ -111,9 +135,9 @@ fn options(app: &App, model: &str, effort: &str, mode: &str) -> V {
     v.push(json!({"id":"mode","name":"Permissions","category":"mode","type":"select","currentValue":mode,
         "options":[
             {"value":"read-only","name":"Read Only","description":"Read workspace files. MCP tools must declare read-only access and get approval."},
-            {"value":"auto","name":"Ask every time","description":"Read workspace files. Ask before edits, PowerShell commands and MCP tools."},
-            {"value":"accept-edits","name":"Accept edits","description":"Read and edit workspace files. Ask before PowerShell commands and MCP tools."},
-            {"value":"full-access","name":"Full Access","description":"Run PowerShell commands and MCP tools without asking, as the current OS user. File tools may access other directories."}
+            {"value":"auto","name":"Ask every time","description":"Read workspace files. Ask before edits, PowerShell, desktop capture or input, and MCP tools."},
+            {"value":"accept-edits","name":"Accept edits","description":"Read and edit workspace files. Ask before PowerShell, desktop capture or input, and MCP tools."},
+            {"value":"full-access","name":"Full Access","description":"Allow PowerShell, desktop capture and input, and MCP tools without asking. File tools may access other directories."}
         ]}));
     json!({"configOptions":v})
 }
@@ -212,8 +236,8 @@ fn command(
             if k == "mode" && s.mode != val {
                 app.granted.lock().unwrap().remove(id);
                 if running && let Some(active) = app.busy.lock().unwrap().get_mut(id) {
-                    // A changed grant must never apply to already queued tool requests.
-                    active.stop();
+                    active.mode.send_replace(val.to_owned());
+                    active.retire_approval(id, Some(val))?;
                 }
             }
             let s = db.get(id)?;
@@ -226,7 +250,12 @@ fn dispatch(app: &Arc<App>, mut req: V, attached: &mut HashMap<String, String>) 
     let id = req["id"].take();
     if req.get("method").is_none() {
         if let Some(k) = id.as_str()
-            && let Some((_, tx)) = app.approvals.lock().unwrap().remove(k)
+            && let Some(approval) = app
+                .busy
+                .lock()
+                .unwrap()
+                .values_mut()
+                .find_map(|active| active.approval.take_if(|a| a.id == k))
         {
             let x = &req["result"]["outcome"];
             let grant = match x["optionId"].as_str() {
@@ -234,7 +263,7 @@ fn dispatch(app: &Arc<App>, mut req: V, attached: &mut HashMap<String, String>) 
                 Some("always") if x["outcome"] == "selected" => Grant::Always,
                 _ => Grant::Deny,
             };
-            let _ = tx.send(grant);
+            let _ = approval.reply.send(grant);
         }
         return Ok(());
     }
@@ -243,7 +272,7 @@ fn dispatch(app: &Arc<App>, mut req: V, attached: &mut HashMap<String, String>) 
     let sid = p["sessionId"].as_str().unwrap_or("");
     if method == "session/cancel" {
         if let Some(active) = app.busy.lock().unwrap().get_mut(sid) {
-            active.stop();
+            active.stop(sid)?;
         }
         if !id.is_null() {
             reply(id, Ok(json!({})))?
@@ -253,7 +282,7 @@ fn dispatch(app: &Arc<App>, mut req: V, attached: &mut HashMap<String, String>) 
     if method == "session/close"
         && let Some(active) = app.busy.lock().unwrap().get_mut(sid)
     {
-        active.stop();
+        active.stop(sid)?;
         attached.remove(sid);
         if !id.is_null() {
             active.closing.push(id);
@@ -287,11 +316,14 @@ fn dispatch(app: &Arc<App>, mut req: V, attached: &mut HashMap<String, String>) 
         if busy.len() >= 6 || busy.contains_key(sid) {
             return reply(id, Err(anyhow::anyhow!("Busy; no prompt was sent")));
         }
+        let (mode_sender, mode) = watch::channel(s.mode.clone());
         busy.insert(
             s.id.clone(),
             Active {
                 cancel: Some(tx),
                 closing: vec![],
+                mode: mode_sender,
+                approval: None,
             },
         );
         drop(busy);
@@ -299,11 +331,7 @@ fn dispatch(app: &Arc<App>, mut req: V, attached: &mut HashMap<String, String>) 
         let mut p = p;
         tokio::spawn(async move {
             let s = Arc::new(s);
-            let result = turn::prompt(&app, &s, p["prompt"].take(), rx).await;
-            app.approvals
-                .lock()
-                .unwrap()
-                .retain(|_, (owner, _)| owner != &s.id);
+            let result = turn::prompt(&app, &s, p["prompt"].take(), rx, &mode).await;
             let closed = {
                 let mut running = app.busy.lock().unwrap();
                 let closed = running.remove(&s.id).unwrap().closing;
@@ -484,7 +512,6 @@ async fn serve(quota: bool) -> Result<()> {
         output_limit,
         cache: Default::default(),
         busy: Default::default(),
-        approvals: Default::default(),
         mcp: Default::default(),
         granted: Default::default(),
     });

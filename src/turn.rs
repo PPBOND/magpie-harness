@@ -4,7 +4,6 @@ use crate::{
     tools, update, wire,
 };
 use anyhow::{Context, Result, bail, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value as V, json};
 use std::sync::{Arc, mpsc};
 use tokio::sync::oneshot;
@@ -29,7 +28,7 @@ pub fn replay(db: &Store, id: &str) -> Result<()> {
         let question: V = serde_json::from_slice(r.get_ref(1)?.as_bytes()?)?;
         for b in question["content"].as_array().context("Corrupt history")? {
             let content = if b["type"] == "image" {
-                json!({"type":"image","mimeType":b["source"]["media_type"],"data":b["source"]["data"]})
+                crate::images::acp_image(b)
             } else {
                 b.clone()
             };
@@ -50,7 +49,7 @@ pub fn replay(db: &Store, id: &str) -> Result<()> {
                         )?,
                         Some("tool_result") => update(
                             id,
-                            json!({"sessionUpdate":"tool_call_update","toolCallId":b["tool_use_id"],"status":if b["is_error"]==true{"failed"}else{"completed"},"content":[{"type":"content","content":{"type":"text","text":b["content"]}}]}),
+                            json!({"sessionUpdate":"tool_call_update","toolCallId":b["tool_use_id"],"status":if b["is_error"]==true{"failed"}else{"completed"},"content":crate::images::tool_content(&b["content"])}),
                         )?,
                         _ => {}
                     }
@@ -97,21 +96,8 @@ fn input(content: &V) -> Result<(V, String)> {
             }
             Some("image") => {
                 let mime = b["mimeType"].as_str().context("Missing image type")?;
-                ensure!(
-                    matches!(
-                        mime,
-                        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-                    ),
-                    "Unsupported image type"
-                );
                 let data = b["data"].as_str().context("Missing image data")?;
-                ensure!(
-                    !data.is_empty()
-                        && data.len() <= 8 * 1024 * 1024
-                        && STANDARD.decode(data).is_ok(),
-                    "Invalid image"
-                );
-                parts.push(json!({"type":"image","source":{"type":"base64","media_type":mime,"data":data}}));
+                parts.push(crate::images::block(mime, data)?);
             }
             Some("resource") if b["resource"]["text"].is_string() => {
                 if b["resource"]["text"]
@@ -269,7 +255,7 @@ fn request(
     s: &Session,
     system: &str,
     messages: Vec<V>,
-    tools: Option<&mcp::Toolset>,
+    tools: Option<(&mcp::Toolset, &str)>,
 ) -> V {
     let summary = tools.is_none();
     let opus = s.model.contains("opus-5-6");
@@ -285,12 +271,12 @@ fn request(
     if !system.is_empty() {
         obj["system"] = json!(system)
     }
-    if let Some(set) = tools {
-        obj["tools"] = tools::definitions(&s.mode);
+    if let Some((set, mode)) = tools {
+        obj["tools"] = tools::definitions(mode);
         obj["tools"]
             .as_array_mut()
             .unwrap()
-            .extend(set.definitions(&s.mode));
+            .extend(set.definitions(mode));
     }
     if let Some(info) = info
         && !info.levels.is_empty()
@@ -325,7 +311,21 @@ async fn compact(
                 }
                 prompt.push_str(msg["role"].as_str().unwrap_or(""));
                 prompt.push(' ');
-                prompt.push_str(&b.to_string());
+                if b["type"] == "tool_result"
+                    && let Some(parts) = b["content"].as_array()
+                {
+                    prompt.push_str("tool_result ");
+                    for part in parts {
+                        prompt.push_str(
+                            part["text"]
+                                .as_str()
+                                .unwrap_or("[Image retained in local history]"),
+                        );
+                        prompt.push('\n');
+                    }
+                } else {
+                    prompt.push_str(&b.to_string());
+                }
                 prompt.push('\n');
             }
         }
@@ -476,6 +476,7 @@ async fn work(
     prompt: &str,
     answer: &mut Vec<V>,
     usage: &mut u64,
+    mode: &tokio::sync::watch::Receiver<String>,
 ) -> Result<&'static str> {
     let turn_started = std::time::Instant::now();
     let one = input["content"].as_array().is_some_and(|a| a.len() == 1);
@@ -543,6 +544,9 @@ async fn work(
                 if b["type"] == "tool_use" {
                     return b.to_string().len();
                 }
+                if b["type"] == "tool_result" {
+                    return result_cost(&b["content"]);
+                }
                 b["text"]
                     .as_str()
                     .or_else(|| b["content"].as_str())
@@ -609,7 +613,9 @@ async fn work(
     }
     // Put messages last for stable prefixes. Each stored JSON block is copied once, without
     // parsing and rebuilding every historical image on each tool invocation.
-    let mut config = request(app, s, &system, vec![], Some(&set));
+    let request_mode = mode.borrow().clone();
+    // Keep this header stable through the turn so signed reasoning can accompany tool results.
+    let mut config = request(app, s, &system, vec![], Some((&set, &request_mode)));
     config.as_object_mut().unwrap().remove("messages");
     let mut buf = serde_json::to_vec(&config)?;
     buf.pop();
@@ -711,10 +717,10 @@ async fn work(
                 )?;
                 Ok(())
             };
-            if !matches!(call["name"].as_str(), Some("read_file" | "list_files")) {
+            if !call["name"].as_str().is_some_and(tools::reads_only) {
                 persist(slot)?;
             }
-            let result = tools::run(app, s, n, call, &set).await?;
+            let result = tools::run(app, s, n, call, &set, mode.clone()).await?;
             *slot = result;
             persist(slot)?;
         }
@@ -734,7 +740,7 @@ async fn work(
             .as_array()
             .unwrap()
             .iter()
-            .map(|b| b["content"].as_str().map_or(0, str::len) as u64 + 96)
+            .map(|b| result_cost(&b["content"]) as u64 + 96)
             .sum::<u64>();
         let available = window.saturating_sub(*usage);
         if result_bytes > available.saturating_mul(3) {
@@ -754,11 +760,29 @@ async fn work(
     }
     bail!("Reached 24 model calls. Review the tool history before resuming.")
 }
+
+fn result_cost(content: &V) -> usize {
+    if let Some(parts) = content.as_array() {
+        parts
+            .iter()
+            .map(|part| {
+                if part["type"] == "image" {
+                    14_400
+                } else {
+                    part["text"].as_str().map_or(0, str::len)
+                }
+            })
+            .sum()
+    } else {
+        content.as_str().map_or(0, str::len)
+    }
+}
 pub async fn prompt(
     app: &App,
     s: &Arc<Session>,
     parts: V,
     mut cancel: oneshot::Receiver<()>,
+    mode: &tokio::sync::watch::Receiver<String>,
 ) -> Result<&'static str> {
     let (q, txt) = input(&parts)?;
     let title = txt
@@ -778,7 +802,7 @@ pub async fn prompt(
     let result = tokio::select! {
      biased;
      _=&mut cancel=>Ok("cancelled"),
-     r=work(app,s,n,q,&txt,&mut answer,&mut usage)=>r,
+     r=work(app,s,n,q,&txt,&mut answer,&mut usage,mode)=>r,
     };
     let status = result.as_ref().copied().unwrap_or("failed");
     let state = if matches!(status, "cancelled" | "failed") && !answer.is_empty() {

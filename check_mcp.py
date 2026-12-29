@@ -2,6 +2,7 @@
 import json, os, queue, subprocess, sys, tempfile, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import check
 
 TOOLS=[
     dict(name="look",description="Reads",inputSchema={"type":"object","anyOf":[{"required":["q"]}]},annotations={"readOnlyHint":True}),
@@ -10,6 +11,7 @@ TOOLS=[
     dict(name="fail",inputSchema={"type":"object"}),
     dict(name="grow",inputSchema={"type":"object"}),
 ]
+PNG=check.PNG
 def answer(req,label,tools):
     method=req["method"];params=req.get("params") or {}
     if method=="initialize":
@@ -18,6 +20,9 @@ def answer(req,label,tools):
     if method=="tools/list":return dict(tools=tools)
     if method=="tools/call":
         if params["name"]=="fail":return dict(content=[dict(type="text",text="no such row")],isError=True)
+        if (params.get('arguments') or {}).get('image'):
+            return dict(content=[dict(type='text',text='Picture'),dict(type='image',mimeType='image/png',data=PNG),
+                                 dict(type='text',text='Second'),dict(type='resource',resource=dict(uri='file:///picture.png',mimeType='image/png',blob=PNG))])
         return dict(content=[dict(type="text",text=f"{label} did {params['name']} {json.dumps(params.get('arguments'))}")])
     return {}
 
@@ -41,8 +46,6 @@ def server(log):
 
 if __name__=="__main__" and sys.argv[1:2]==["--server"]:
     server(sys.argv[2]);sys.exit()
-
-import check
 
 requests=[]
 class Gateway(BaseHTTPRequestHandler):
@@ -123,10 +126,10 @@ def run(root,env):
         return result["content"]
     c.prompt(sid,"hello")
     assert any(e["sessionUpdate"]=="available_commands_update" for e in c.events)
-    builtins=['list_files','read_file','edit_file','powershell']
+    builtins=['list_files','read_file','find','grep','edit_file','write_file','powershell','computer_use']
     assert names()==builtins+["mcp__local__look","mcp__local__change_it","mcp__local__wait","mcp__local__fail","mcp__local__grow","mcp__remote__look","mcp__remote__change_it"],names()
     assert "guide of local" in requests[-1]["system"] and "guide of remote" in requests[-1]["system"]
-    assert "anyOf" not in requests[-1]["tools"][3]["input_schema"]
+    assert "anyOf" not in requests[-1]["tools"][names().index("mcp__local__look")]["input_schema"]
     start=lines()[0].split(" ",4)
     assert start[2]=="clean" and start[3]=="local-secret" and Path(start[4]).samefile(work),start
     # Every call asks in Auto, and a refusal reaches no server.
@@ -139,10 +142,15 @@ def run(root,env):
     assert use("mcp__local__fail",ok=False)=="no such row"
     use("mcp__remote__look",allow="always");use("mcp__remote__look",asks=0,allow=False)
     use("mcp__local__look",asks=1)
+    result=use('mcp__remote__look',asks=0,args='{"image":true}')
+    assert result[0]['text']=='Picture' and result[1]['source']['data']==PNG
+    assert result[2]['text']=='Second' and result[3]['source']['data']==PNG
+    assert any(block['content'].get('data')==PNG for e in c.events if e['sessionUpdate']=='tool_call_update' for block in e['content'])
     # Read Only offers what is marked read-only and still asks. Nothing else runs.
     mode("read-only")
+    use("mcp__local__look",ok=False,allow="always")
     use("mcp__local__look");use("mcp__local__change_it",ok=False,asks=0)
-    assert names()[2:]==["mcp__local__look","mcp__remote__look"],names()
+    assert names()==builtins[:4]+["mcp__local__look","mcp__remote__look"],names()
     mode("full-access");use("mcp__local__change_it",asks=0,allow=False)
     use("mcp__local__grow",asks=0);c.prompt(sid,"again");assert "mcp__local__late" in names()
     print("PASS stdio and HTTP tools, instructions, approval, read-only, always allow, changed tool list")
