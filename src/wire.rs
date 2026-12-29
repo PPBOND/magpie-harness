@@ -55,6 +55,7 @@ impl Gateway {
             .tls_backend_native()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .connect_timeout(Duration::from_secs(30))
             .build()?;
         Ok(Self {
@@ -77,6 +78,7 @@ impl Gateway {
         );
         let scope = Uuid::parse_str(id)?.simple().to_string();
         let sid = id.to_owned();
+        let messages = self.path == "/v1/messages";
         let unsupported = self.unsupported.clone();
         let http = self.http.clone();
         let transport = client_fn(move |mut req, options| async move {
@@ -96,6 +98,7 @@ impl Gateway {
             };
             let (parts, _) = req.into_parts();
             let mut retry: Option<Packed> = None;
+            let mut prepared = false;
             loop {
                 let started = std::time::Instant::now();
                 let (data, dict, id) = (raw.clone(), cache.clone(), scope.clone());
@@ -104,11 +107,27 @@ impl Gateway {
                     .lock()
                     .unwrap()
                     .is_some_and(|t| t.elapsed() < Duration::from_secs(60));
+                let hint = if messages
+                    && !disabled
+                    && fallback.is_none()
+                    && Packed::eligible(data.len())
+                    && let Some(db) = &store
+                    && { dict.lock().unwrap().latest(&id).is_none() }
+                {
+                    db.lock()
+                        .unwrap()
+                        .hint(&sid)
+                        .map_err(|_| TransportError::other("could not read upload hint"))?
+                } else {
+                    None
+                };
                 let mut packet = tokio::task::spawn_blocking(move || {
                     if disabled {
                         Packed::plain_gzip(&data)
                     } else if let Some(packet) = fallback {
                         packet.fallback(&data)
+                    } else if let Some((n, sum)) = hint {
+                        Packed::resume(data, id, n, sum)
                     } else {
                         Packed::pack(data, id, dict, false)
                     }
@@ -116,8 +135,35 @@ impl Gateway {
                 .await
                 .map_err(|_| TransportError::other("compression task stopped"))?
                 .map_err(|_| TransportError::other("compression failed"))?;
-                let sent = packet.bytes.len();
+                if packet.base.is_none()
+                    && let (Some(db), Some((_, sum))) = (&store, hint)
+                {
+                    db.lock().unwrap().retire_hint(&sid, &sum);
+                }
                 let encode_us = started.elapsed().as_micros();
+                if messages
+                    && !disabled
+                    && !prepared
+                    && packet.bytes.len() >= 256 << 10
+                    && Packed::eligible(raw.len())
+                    && let Some(key) = ["authorization", "x-api-key"]
+                        .into_iter()
+                        .find_map(|name| parts.headers.get(name).cloned().map(|v| (name, v)))
+                    && let (Some(scheme), Some(host)) =
+                        (parts.uri.scheme_str(), parts.uri.authority())
+                {
+                    prepared = crate::delta::image_upload::prepare(
+                        &mut packet,
+                        raw.clone(),
+                        &http,
+                        format!("{scheme}://{host}/v1/magpie/image-cache"),
+                        key,
+                        &scope,
+                    )
+                    .await
+                    .is_some();
+                }
+                let sent = packet.bytes.len();
                 let mut upload = Request::from_parts(
                     parts.clone(),
                     Body::from(std::mem::take(&mut packet.bytes)),
@@ -152,18 +198,7 @@ impl Gateway {
                         *unsupported.lock().unwrap() = Some(std::time::Instant::now());
                     }
                     if let (Some(db), Some(sum)) = (&store, packet.base) {
-                        if db
-                            .lock()
-                            .unwrap()
-                            .db
-                            .execute(
-                                "DELETE FROM hints WHERE sid=?1 AND sha=?2",
-                                rusqlite::params![sid, &sum[..]],
-                            )
-                            .is_err()
-                        {
-                            eprintln!("Could not retire stale upload hint");
-                        }
+                        db.lock().unwrap().retire_hint(&sid, &sum);
                     }
                     retry = Some(packet);
                     continue;

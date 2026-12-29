@@ -2,12 +2,6 @@ use super::*;
 #[path = "bench.rs"]
 mod bench;
 use std::io::Read;
-#[test]
-fn pre_boot_hint_never_panics() {
-    let now = Instant::now();
-    assert_eq!(confirmation_time(now, 0), Some(now));
-    assert_eq!(confirmation_time(now, u64::MAX), None);
-}
 fn body(n: usize, mut seed: u64) -> Bytes {
     let mut v = Vec::with_capacity(n);
     for _ in 0..n {
@@ -105,12 +99,12 @@ fn exact_branch_beats_short_head_and_miss_reuses_index() {
     verify(&packed, &a, &a);
     assert!(packed.bytes.len() < 1024);
     let next = packed.next.as_ref().unwrap();
-    let anchor = next.anchors.values().next().unwrap() as *const u32;
+    let anchor = next.anchors().values().next().unwrap() as *const u32;
     let retry = packed.fallback(&a).unwrap();
     verify(&retry, &[], &a);
     assert_eq!(
         anchor,
-        retry.next.unwrap().anchors.values().next().unwrap() as *const u32
+        retry.next.unwrap().anchors().values().next().unwrap() as *const u32
     );
 }
 
@@ -137,5 +131,112 @@ fn replace_append_only_after_ack() {
         h.insert("x-magpie-kept-body", field(&Sha256::digest(&raw).into()));
         p.confirm(&h, &cache);
         assert_eq!(cache.lock().unwrap().0.len(), 1);
+    }
+}
+
+fn png_history() -> (Bytes, Bytes) {
+    use image::ImageEncoder;
+    use serde_json::json;
+    let mut calls = vec![json!({"type":"thinking","thinking":"inspect","signature":"signed-A"})];
+    let mut results = Vec::new();
+    for i in 1..=4 {
+        let pixels = body(800 * 768 * 3, i);
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&pixels, 800, 768, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let image = crate::images::read_file(&mut png.as_slice())
+            .unwrap()
+            .unwrap();
+        assert_eq!(image["source"]["data"], STANDARD.encode(&png));
+        let id = format!("read-{i}");
+        calls.push(json!({"type":"tool_use","id":id,"name":"read_file",
+                          "input":{"path":format!("{i}.png")}}));
+        results.push(json!({"type":"tool_result","tool_use_id":id,
+                            "is_error":false,"content":[image]}));
+    }
+    let mut req = json!({"messages":[
+        {"role":"user","content":"inspect"},
+        {"role":"assistant","content":calls},
+        {"role":"user","content":results}
+    ]});
+    let old = serde_json::to_vec(&req).unwrap();
+    req["messages"].as_array_mut().unwrap().extend([
+        json!({"role":"assistant","content":[{"type":"text","text":"seen"}]}),
+        json!({"role":"user","content":[{"type":"text","text":"continue"}]}),
+    ]);
+    (old.into(), serde_json::to_vec(&req).unwrap().into())
+}
+
+#[test]
+fn resume_four_png_results_and_signed_history() {
+    let (old, raw) = png_history();
+    let sum = Sha256::digest(&old).into();
+    let packet = Packed::resume(raw.clone(), "s".into(), old.len(), sum).unwrap();
+    assert_eq!(packet.base, Some(sum));
+    assert!(packet.bytes.len() < 4096);
+    verify(&packet, &old, &raw);
+    let mut h = http::HeaderMap::new();
+    packet.headers(&mut h);
+    assert_eq!(h["available-dictionary"], field(&sum));
+    let digest = field(&Sha256::digest(&raw).into());
+    assert_eq!(h["x-magpie-body-digest"], digest);
+    assert!(packet.next.as_ref().unwrap().anchors.get().is_none());
+    let cache = Cache::default();
+    h.insert("x-magpie-kept-body", digest);
+    packet.confirm(&h, &cache);
+    let mut next = raw[..raw.len() - 2].to_vec();
+    next.extend_from_slice(
+        br#",{"role":"assistant","content":"ok"},{"role":"user","content":"again"}]}"#,
+    );
+    let next = Bytes::from(next);
+    let warm = Packed::pack(next.clone(), "s".into(), cache.clone(), false).unwrap();
+    assert!(warm.previous.is_some());
+    verify(&warm, &raw, &next);
+    assert!(cache.lock().unwrap().0[0].anchors.get().is_none());
+    assert!(warm.next.as_ref().unwrap().anchors.get().is_none());
+
+    // Reading an image again must match its earlier occurrence even though
+    // those bytes also occur inside the already copied prefix.
+    let mut request: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    let messages = request["messages"].as_array_mut().unwrap();
+    let mut call = messages[1]["content"][1].take();
+    let mut result = messages[2]["content"][0].take();
+    call["id"] = "read-again".into();
+    result["tool_use_id"] = "read-again".into();
+    let mut repeated = raw[..raw.len() - 2].to_vec();
+    repeated.extend_from_slice(br#",{"role":"assistant","content":["#);
+    serde_json::to_writer(&mut repeated, &call).unwrap();
+    repeated.extend_from_slice(br#"]},{"role":"user","content":["#);
+    serde_json::to_writer(&mut repeated, &result).unwrap();
+    repeated.extend_from_slice(b"]}]}");
+    let repeated = Bytes::from(repeated);
+    let p = Packed::pack(repeated.clone(), "s".into(), cache, false).unwrap();
+    assert!(p.bytes.len() < 4096);
+    verify(&p, &raw, &repeated);
+    let cold = Packed::resume(repeated.clone(), "s".into(), old.len(), sum).unwrap();
+    assert!(cold.bytes.len() < 4096);
+    verify(&cold, &old, &repeated);
+}
+
+#[test]
+fn resume_rejects_changed_history_and_bad_lengths() {
+    let mut old = body(MIN, 93).to_vec();
+    old.extend_from_slice(b"]}");
+    let sum = Sha256::digest(&old).into();
+    let mut raw = old[..MIN].to_vec();
+    raw.extend_from_slice(b",{}]}");
+    for pos in [0, MIN - 1, MIN] {
+        let mut changed = raw.clone();
+        changed[pos] ^= 1;
+        let p = Packed::resume(changed.clone().into(), "s".into(), old.len(), sum).unwrap();
+        assert!(p.base.is_none());
+        verify(&p, &[], &changed);
+        assert_eq!(p.next.unwrap().sum[..], Sha256::digest(&changed)[..]);
+    }
+    for n in [0, 1, MIN - 1, old.len() - 1, raw.len(), usize::MAX] {
+        let p = Packed::resume(raw.clone().into(), "s".into(), n, sum).unwrap();
+        assert!(p.base.is_none());
+        verify(&p, &[], &raw);
     }
 }

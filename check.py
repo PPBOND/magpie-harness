@@ -34,6 +34,13 @@ class Mock(BaseHTTPRequestHandler):
         raw=self.rfile.read(int(self.headers["Content-Length"]))
         enc=self.headers.get("content-encoding")
         encodings.append(enc)
+        if getattr(self.server,"reject_upload",None):
+            status=self.server.reject_upload
+            if status=="disconnect":return
+            self.send_response(status)
+            if status==408:self.send_header("x-magpie-dictionary-miss","1")
+            self.end_headers()
+            return
         if enc=="dcz":
             assert raw[:8]==bytes.fromhex('5e2a4d1820000000')
             self.send_response(400)
@@ -89,6 +96,16 @@ class Mock(BaseHTTPRequestHandler):
                 input=dict(path="untouched.txt",old_text="",new_text="bad") if writing else dict(path="proof.txt"))
             e("content_block_start",index=0,content_block=block)
             reason="tool_use"
+        elif q=="four png results":
+            e("content_block_start",index=0,content_block=dict(type="thinking",thinking="look",signature="signed-A"))
+            e("content_block_stop",index=0)
+            for i in range(4):
+                e("content_block_start",index=i+1,content_block=dict(type="tool_use",id=f"png-{i}",
+                    name="read_file",input=dict(path=f"image{i}.png")))
+                e("content_block_stop",index=i+1)
+            e("message_delta",delta={"stop_reason":"tool_use"},usage={"output_tokens":5})
+            e("message_stop")
+            return
         elif q=="large results":
             for i in range(2):
                 e('content_block_start',index=i,content_block={"type":"tool_use","id":"read"+str(i),"name":"read_file","input":{"path":f"part{i}.txt"}})
@@ -484,6 +501,58 @@ def cache_prefix(root,env,server):
         assert set(server.attribution)=={('magpie/arco-harness','arco-magpie')},server.attribution
         print('PASS stable model prefix and attribution through tool use, identity, gzip, DCZ miss and restart')
     finally:c.close()
+
+def dcz_resume(root,env,server):
+    images=[]
+    small=base64.b64decode(PNG)
+    for i in range(4):
+        data=small[:-12]+png_chunk(b'tEXt',b'note\0'+bytes([65+i])*8192)+small[-12:]
+        (root/f'image{i}.png').write_bytes(data)
+        images.append(base64.b64encode(data).decode())
+    c=Harness(root,env)
+    sid=c.call("session/new",dict(cwd=str(root)))["sessionId"]
+    db=sqlite3.connect(Path(env['ARCO_MAGPIE_HOME'])/'history.sqlite3')
+    def hint():
+        return db.execute("SELECT bytes,sha FROM hints WHERE sid=?",(sid,)).fetchone()
+    try:
+        c.prompt(sid,'four png results')
+        messages=requests[-1]['messages']
+        calls,results=[m['content'] for m in messages[-2:]]
+        assert calls[0]['signature']=='signed-A'
+        assert [b['id'] for b in calls[1:]]==[b['tool_use_id'] for b in results]==[f'png-{i}' for i in range(4)]
+        assert [b['content'][0]['source']['data'] for b in results]==images
+        n,sha=hint()
+        c.close()
+        c=Harness(root,env)
+        server.skip_ack=True
+        for age,reject,expected in [
+            (10800,'disconnect',['dcz']), (10800,408,['dcz']), (10800,400,['dcz']),
+            (86340,None,['dcz','gzip']), (86400,None,['gzip']), (-60,None,['gzip']),
+            (10800,None,['dcz','gzip'])
+        ]:
+            with db:
+                db.execute("INSERT OR REPLACE INTO hints VALUES(?,?,?,unixepoch()-?)",(sid,n,sha,age))
+            c.call('session/resume',dict(sessionId=sid,cwd=str(root)))
+            server.reject_upload=reject
+            start=len(encodings)
+            c.prompt(sid,"continue",fail=bool(reject))
+            assert encodings[start:]==expected,(age,reject,encodings[start:])
+            if reject:
+                assert hint()==(n,sha)
+            else:
+                assert requests[-1]['messages'][:len(messages)]==messages
+                if expected[0]=='dcz':assert hint() is None
+            c.call('session/close',dict(sessionId=sid))
+        with db:
+            db.execute("INSERT OR REPLACE INTO hints VALUES(?,?,?,unixepoch())",(sid,n,bytes(32)))
+        c.call('session/resume',dict(sessionId=sid,cwd=str(root)))
+        start=len(encodings)
+        c.prompt(sid,'changed digest')
+        assert encodings[start:]==['gzip'] and hint() is None
+        print('PASS signed PNG history, 3h/24h, stale hints, explicit miss and ambiguous failures')
+    finally:
+        db.close()
+        c.close()
 
 def recovery(root,env,server):
     a=root/'work';a.mkdir()
@@ -1066,6 +1135,8 @@ if __name__=="__main__":
                 steering(root,env,server)
             elif '--cache-prefix' in sys.argv:
                 cache_prefix(root,env,server)
+            elif '--dcz-resume' in sys.argv:
+                dcz_resume(root,env,server)
             elif '--continuity' in sys.argv:
                 continuity(root,env,server)
             elif '--discovery' in sys.argv:

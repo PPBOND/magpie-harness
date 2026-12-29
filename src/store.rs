@@ -398,6 +398,8 @@ impl Store {
                 answer.starts_with(b"[") && answer.ends_with(b"]") && answer.len() > 2,
                 "Invalid history"
             );
+            // Leave space for the next prompt after a large image result.
+            buf.reserve(question.len() + answer.len() + 4096);
             buf.extend_from_slice(question);
             buf.push(b',');
             buf.extend_from_slice(&answer[1..answer.len() - 1]);
@@ -405,9 +407,29 @@ impl Store {
         }
         Ok(())
     }
-    pub fn hint(&self, id: &str) -> Result<Option<(usize, Vec<u8>, u64)>> {
-        Ok(self.db.query_row("SELECT bytes,sha,unixepoch()-stamp FROM hints WHERE sid=?1 AND unixepoch()-stamp BETWEEN 0 AND 3599",[id],
-            |r|Ok((r.get::<_,i64>(0)? as usize,r.get(1)?,r.get::<_,i64>(2)? as u64))).optional()?)
+    pub fn hint(&self, id: &str) -> Result<Option<(usize, [u8; 32])>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT bytes,sha FROM hints WHERE sid=?1 AND typeof(stamp)='integer'
+             AND unixepoch()-stamp BETWEEN 0 AND 86399 AND typeof(bytes)='integer'
+             AND bytes BETWEEN 16384 AND 50331648 AND typeof(sha)='blob' AND length(sha)=32",
+                [id],
+                |r| Ok((r.get::<_, u32>(0)? as usize, r.get(1)?)),
+            )
+            .optional()?)
+    }
+    pub fn retire_hint(&self, id: &str, sum: &[u8; 32]) {
+        if self
+            .db
+            .execute(
+                "DELETE FROM hints WHERE sid=?1 AND sha=?2",
+                params![id, &sum[..]],
+            )
+            .is_err()
+        {
+            eprintln!("Could not retire stale upload hint");
+        }
     }
     pub fn turns(&self, id: &str, after: i64, until: i64) -> Result<Vec<(i64, Vec<V>)>> {
         let mut q=self.db.prepare("SELECT n,question,answer FROM turns WHERE sid=?1 AND state IN ('ok','partial') AND n>?2 AND n<=?3 ORDER BY n")?;

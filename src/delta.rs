@@ -4,9 +4,12 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use http::HeaderValue;
 use sha2::{Digest, Sha256};
+#[path = "image_upload.rs"]
+pub mod image_upload;
 use std::{
     collections::{HashMap, VecDeque},
     io::{self, Write},
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 
@@ -15,6 +18,7 @@ const MIB: usize = 1 << 20;
 const MIN: usize = 16 << 10;
 const MAX: usize = 48 * MIB;
 const BUDGET: usize = 128 * MIB;
+const MEMORY_TTL: Duration = Duration::from_secs(3600);
 const MAGIC: [u8; 8] = [0x5e, 0x2a, 0x4d, 0x18, 0x20, 0, 0, 0];
 type Anchors = HashMap<u64, u32>;
 pub struct Dict {
@@ -23,7 +27,7 @@ pub struct Dict {
     sum: [u8; 32],
     prefix: Sha256,
     at: Instant,
-    anchors: Anchors,
+    anchors: OnceLock<Anchors>,
 }
 #[derive(Default)]
 pub struct Pool(VecDeque<std::sync::Arc<Dict>>);
@@ -31,15 +35,14 @@ impl Pool {
     pub fn latest(&self, scope: &str) -> Option<(usize, [u8; 32], Instant)> {
         self.0
             .iter()
-            .find(|d| d.scope == scope && d.at.elapsed() < Duration::from_secs(3600))
+            .find(|d| d.scope == scope && d.at.elapsed() < MEMORY_TTL)
             .map(|d| (d.body.len(), d.sum, d.at))
     }
     pub fn forget(&mut self, key: &str) {
         self.0.retain(|d| d.scope != key)
     }
     pub fn expire(&mut self) {
-        self.0
-            .retain(|d| d.at.elapsed() < Duration::from_secs(3600))
+        self.0.retain(|d| d.at.elapsed() < MEMORY_TTL)
     }
     fn keep(&mut self, d: Dict, superseded: Option<[u8; 32]>) {
         self.expire();
@@ -57,39 +60,14 @@ impl Pool {
         self.0.push_front(std::sync::Arc::new(d));
         let mut size = 0;
         self.0.retain(|e| {
-            size += e.body.len() + e.anchors.capacity() * 24;
+            // Budget even an index built later, without locking the pool during matching.
+            size += e.body.len() + e.anchor_limit() * 2 * 24;
             size <= BUDGET
         });
     }
 }
 pub type Cache = std::sync::Arc<std::sync::Mutex<Pool>>;
 
-fn confirmation_time(now: Instant, age: u64) -> Option<Instant> {
-    now.checked_sub(Duration::from_secs(age))
-}
-
-// A confirmed earlier request is a prefix of this transcript plus the JSON terminator.
-// A new model, changed notes or a new checkpoint invalidate this shortcut by digest.
-pub fn recover(cache: &Cache, scope: &str, history: &[u8], hint: (usize, Vec<u8>, u64)) -> bool {
-    let (n, sum, age) = hint;
-    if !(MIN..=MAX).contains(&n) || n - 2 > history.len() || age >= 3600 {
-        return false;
-    }
-    // A persisted hint can predate the current boot's monotonic clock.
-    let Some(confirmed) = confirmation_time(Instant::now(), age) else {
-        return false;
-    };
-    let mut data = Vec::with_capacity(n);
-    data.extend_from_slice(&history[..n - 2]);
-    data.extend_from_slice(b"]}");
-    let mut d = Dict::build(scope.into(), data.into(), None);
-    if d.sum.as_slice() != sum {
-        return false;
-    }
-    d.at = confirmed;
-    cache.lock().unwrap().keep(d, None);
-    true
-}
 #[cfg(test)]
 #[path = "delta_tests.rs"]
 mod tests;
@@ -112,45 +90,41 @@ fn split(len: usize) -> usize {
     len.saturating_sub(4096) / 64 * 64
 }
 impl Dict {
-    fn build(scope: String, body: Bytes, old: Option<&Dict>) -> Self {
-        // Caller has compared the prefix byte for byte.
+    fn build(scope: String, body: Bytes, start: usize, mut prefix: Sha256) -> Self {
         let cut = split(body.len());
-        let (start, mut prefix, mut a) = if let Some(d) = old {
-            let start = split(d.body.len());
-            let mut index = d.anchors.clone();
-            index.retain(|_, i| (*i as usize) + SPAN <= start);
-            (start, d.prefix.clone(), index)
-        } else {
-            (
-                0,
-                Sha256::new(),
-                HashMap::with_capacity((body.len() / 960).min(65536)),
-            )
-        };
         prefix.update(&body[start..cut]);
         let sum = prefix.clone().chain_update(&body[cut..]).finalize().into();
-        // A 64-bit Gear hash depends only on the previous 64 bytes.
-        let resume = start.saturating_sub(SPAN - 1);
-        let begin = resume.saturating_sub(64);
-        let mut h = 0u64;
-        for (off, &v) in body[begin..].iter().enumerate() {
-            let i = begin + off;
-            h = (h << 1).wrapping_add(GEAR[v as usize]);
-            if h & 1023 == 0 && i >= resume && i + SPAN <= body.len() {
-                if a.len() >= 65536 {
-                    break;
-                }
-                a.entry(h).or_insert(i as u32);
-            }
-        }
         Self {
             scope,
             body,
             sum,
             prefix,
             at: Instant::now(),
-            anchors: a,
+            anchors: OnceLock::new(),
         }
+    }
+    fn anchor_limit(&self) -> usize {
+        (self.body.len() / 256).min(65536)
+    }
+    // Most requests only append a small tail. Index a body only for non-prefix matches.
+    fn anchors(&self) -> &Anchors {
+        self.anchors.get_or_init(|| self.index(0, self.body.len()))
+    }
+    fn index(&self, start: usize, end: usize) -> Anchors {
+        let limit = self.anchor_limit();
+        let mut a = HashMap::with_capacity(((end - start) / 960).min(limit));
+        let mut h = 0u64;
+        for (off, &v) in self.body[start..end].iter().enumerate() {
+            h = (h << 1).wrapping_add(GEAR[v as usize]);
+            let i = start + off;
+            if h & 1023 == 0 && i + SPAN <= end {
+                a.entry(h).or_insert(i as u32);
+                if a.len() == limit {
+                    break;
+                }
+            }
+        }
+        a
     }
 }
 fn same(a: &[u8], b: &[u8]) -> usize {
@@ -192,15 +166,20 @@ fn copy_frame(out: &mut Vec<u8>, dist: usize, mut n: usize, dict_len: usize) {
         out.extend_from_slice(&bits.to_le_bytes()[..nb]);
     }
 }
-fn delta(next: &Dict, base: &Dict, shared: usize) -> io::Result<Vec<u8>> {
+fn delta(next: &Dict, base: Option<&Dict>, shared: usize, sum: &[u8; 32]) -> io::Result<Vec<u8>> {
     let b = &next.body;
-    let d = &base.body;
+    // For a verified hint only the prefix is contiguous. The server's dictionary
+    // also contains the old closing "]}", so all copy distances include those bytes.
+    let (d, dict_len) = match base {
+        Some(base) => (base.body.as_ref(), base.body.len()),
+        None => (&b[..shared], shared + 2),
+    };
     let mut out = Vec::with_capacity(4096);
     out.extend_from_slice(&MAGIC);
-    out.extend_from_slice(&base.sum);
+    out.extend_from_slice(sum);
     let mut pos = shared;
     if pos >= 1024 {
-        copy_frame(&mut out, d.len(), pos, d.len())
+        copy_frame(&mut out, dict_len, pos, dict_len)
     } else {
         pos = 0
     }
@@ -226,11 +205,26 @@ fn delta(next: &Dict, base: &Dict, shared: usize) -> io::Result<Vec<u8>> {
     let mut matches: Vec<_> = if small {
         Vec::new()
     } else {
-        next.anchors
+        let recovered;
+        let anchors = if let Some(base) = base {
+            base.anchors()
+        } else {
+            recovered = next.index(0, shared);
+            &recovered
+        };
+        // A full index keeps the first occurrence, hiding a repeated PNG in the tail.
+        let middle;
+        let index = if let Some(index) = next.anchors.get() {
+            index
+        } else {
+            middle = next.index(pos, end_of_middle);
+            &middle
+        };
+        index
             .iter()
             .filter_map(|(key, &i)| {
                 (i as usize >= pos && (i as usize) + SPAN <= end_of_middle)
-                    .then(|| base.anchors.get(key).map(|&j| (i as usize, j as usize)))
+                    .then(|| anchors.get(key).map(|&j| (i as usize, j as usize)))
                     .flatten()
             })
             .collect()
@@ -243,10 +237,14 @@ fn delta(next: &Dict, base: &Dict, shared: usize) -> io::Result<Vec<u8>> {
             return Ok(());
         }
         if encoder.is_none() {
-            encoder = Some(zstd::bulk::Compressor::with_dictionary(
-                3,
-                &d[d.len().saturating_sub(if small { 16384 } else { MIB })..],
-            )?)
+            encoder = Some(if base.is_some() {
+                zstd::bulk::Compressor::with_dictionary(
+                    3,
+                    &d[d.len().saturating_sub(if small { 16384 } else { MIB })..],
+                )?
+            } else {
+                zstd::bulk::Compressor::new(3)?
+            })
         }
         out.extend(encoder.as_mut().unwrap().compress(s)?);
         Ok(())
@@ -264,7 +262,7 @@ fn delta(next: &Dict, base: &Dict, shared: usize) -> io::Result<Vec<u8>> {
             continue;
         }
         gap(&mut out, &b[pos..i])?;
-        copy_frame(&mut out, d.len() - j, end - i, d.len());
+        copy_frame(&mut out, dict_len - j, end - i, dict_len);
         pos = end;
         runs += 1;
         if runs == 256 {
@@ -273,7 +271,7 @@ fn delta(next: &Dict, base: &Dict, shared: usize) -> io::Result<Vec<u8>> {
     }
     gap(&mut out, &b[pos..end_of_middle])?;
     if suffix > 0 {
-        copy_frame(&mut out, suffix, suffix, d.len())
+        copy_frame(&mut out, suffix, suffix, dict_len)
     }
     Ok(out)
 }
@@ -286,9 +284,43 @@ pub struct Packed {
     pub base: Option<[u8; 32]>,
 }
 impl Packed {
+    pub fn eligible(len: usize) -> bool {
+        (MIN..=MAX).contains(&len)
+    }
+    // The old Messages request is exactly raw[..n-2] plus "]}". Fork the hash
+    // state so verification and the new digest share one pass over the images.
+    pub fn resume(raw: Bytes, scope: String, n: usize, sum: [u8; 32]) -> io::Result<Self> {
+        if !Self::eligible(raw.len()) {
+            return Self::plain_gzip(&raw);
+        }
+        let mut prefix = Sha256::new();
+        let mut start = 0;
+        let valid = Self::eligible(n) && n < raw.len() && raw[n - 2] == b',' && {
+            start = split(n);
+            prefix.update(&raw[..start]);
+            let digest = prefix
+                .clone()
+                .chain_update(&raw[start..n - 2])
+                .chain_update(b"]}")
+                .finalize();
+            digest[..] == sum
+        };
+        let cur = Dict::build(scope, raw.clone(), start, prefix);
+        if !valid {
+            return Self::gzip(&raw, Some(cur));
+        }
+        let bytes = delta(&cur, None, n - 2, &sum)?;
+        Ok(Self {
+            bytes,
+            previous: Some(field(&sum)),
+            base: Some(sum),
+            replaced: Some(sum),
+            next: Some(cur),
+        })
+    }
     pub fn pack(raw: Bytes, scope: String, cache: Cache, full: bool) -> io::Result<Self> {
         let mut next = None;
-        if (MIN..=MAX).contains(&raw.len()) {
+        if Self::eligible(raw.len()) {
             let candidates: Vec<_> = if full {
                 Vec::new()
             } else {
@@ -304,7 +336,11 @@ impl Packed {
             let common = head.map_or(0, |d| same(&raw, &d.body));
             let reusable =
                 head.filter(|d| raw.len() >= d.body.len() && common >= split(d.body.len()));
-            let cur = Dict::build(scope, raw.clone(), reusable.map(|d| d.as_ref()));
+            let (start, prefix) = reusable.map_or_else(
+                || (0, Sha256::new()),
+                |d| (split(d.body.len()), d.prefix.clone()),
+            );
+            let cur = Dict::build(scope, raw.clone(), start, prefix);
             if !full {
                 // A restored branch can exactly match a non-head entry even
                 // when the head is a short prefix. Reuse the computed digest.
@@ -317,10 +353,11 @@ impl Packed {
                             .iter()
                             .rev()
                             .filter_map(|d| {
+                                let anchors = d.anchors();
                                 let score = cur
-                                    .anchors
+                                    .anchors()
                                     .keys()
-                                    .filter(|k| d.anchors.contains_key(*k))
+                                    .filter(|k| anchors.contains_key(*k))
                                     .count();
                                 (score >= 4 || d.body.get(..1024) == raw.get(..1024))
                                     .then_some((score, d))
@@ -334,7 +371,7 @@ impl Packed {
                     } else {
                         same(&raw, &base.body)
                     };
-                    let bytes = delta(&cur, base, equal)?;
+                    let bytes = delta(&cur, Some(base), equal, &base.sum)?;
                     if bytes.len() < raw.len() {
                         return Ok(Self {
                             bytes,

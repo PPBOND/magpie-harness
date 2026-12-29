@@ -907,40 +907,34 @@ async fn work(
     let request_mode = mode.borrow().clone();
     // Keep this header stable through the turn so signed reasoning can accompany tool results.
     let scope = s.id.replace('-', "");
-    let build =
-        |s: &Session, answer: &[V], recover_hint: bool| -> Result<(Vec<u8>, (usize, usize))> {
-            let mut config = request(app, s, &system, vec![], Some((&set, &request_mode)));
-            config.as_object_mut().unwrap().remove("messages");
-            let mut buf = serde_json::to_vec(&config)?;
-            buf.pop();
-            buf.extend_from_slice(b",\"messages\":[");
-            let header = buf.len();
-            let db = app.store.lock().unwrap();
-            db.prepare_prefix(&s.id, cut, &buf, app.gw.path)?;
-            db.append_history(&s.id, cut, &mut buf)?;
-            let prior = buf.len() - header;
-            if recover_hint && let Some(hint) = db.hint(&s.id)? {
-                crate::delta::recover(&app.cache, &scope, &buf, hint);
+    let build = |s: &Session, answer: &[V]| -> Result<(Vec<u8>, (usize, usize))> {
+        let mut config = request(app, s, &system, vec![], Some((&set, &request_mode)));
+        config.as_object_mut().unwrap().remove("messages");
+        let mut buf = serde_json::to_vec(&config)?;
+        buf.pop();
+        buf.extend_from_slice(b",\"messages\":[");
+        let header = buf.len();
+        let db = app.store.lock().unwrap();
+        db.prepare_prefix(&s.id, cut, &buf, app.gw.path)?;
+        db.append_history(&s.id, cut, &mut buf)?;
+        let prior = buf.len() - header;
+        drop(db);
+        serde_json::to_writer(&mut buf, &input)?;
+        for message in answer {
+            if message["content"].as_array().is_some_and(Vec::is_empty) {
+                continue;
             }
-            drop(db);
-            serde_json::to_writer(&mut buf, &input)?;
-            for message in answer {
-                if message["content"].as_array().is_some_and(Vec::is_empty) {
-                    continue;
-                }
-                buf.push(b',');
-                serde_json::to_writer(&mut buf, message)?;
-            }
-            if app.gw.path != "/v1/messages" {
-                buf.extend_from_slice(b"]}");
-                buf = crate::openai::encode(app.gw.path, &buf)?;
-            }
-            Ok((buf, (header, prior)))
-        };
-    let cold = app.cache.lock().unwrap().latest(&scope).is_none();
+            buf.push(b',');
+            serde_json::to_writer(&mut buf, message)?;
+        }
+        if app.gw.path != "/v1/messages" {
+            buf.extend_from_slice(b"]}");
+            buf = crate::openai::encode(app.gw.path, &buf)?;
+        }
+        Ok((buf, (header, prior)))
+    };
     let mut selected = s.clone();
-    let (mut buf, mut context_prefix) =
-        build(&selected, &[], cold && app.gw.path == "/v1/messages")?;
+    let (mut buf, mut context_prefix) = build(&selected, &[])?;
     let started = std::time::Instant::now();
     let mut turn_output = Some(0u64);
     loop {
@@ -972,7 +966,7 @@ async fn work(
                             )
                         });
                 }
-                (buf, context_prefix) = build(&next, answer, false)?;
+                (buf, context_prefix) = build(&next, answer)?;
                 selected = Arc::new(next);
                 turn_output = Some(0);
             }
@@ -1170,25 +1164,50 @@ async fn work(
         for id in steering_receipts {
             crate::reply(id, Ok(json!({"outcome":"injected"})))?;
         }
-        let pair = &answer[batch..];
-        let tail = if app.gw.path == "/v1/messages" {
-            let mut tail = serde_json::to_vec(pair)?;
-            tail[0] = b',';
-            tail.pop();
-            tail
-        } else {
-            crate::openai::tool_tail(app.gw.path, pair)?
-        };
-        let len = frozen.len() - 2;
-        if frozen.is_unique() {
-            buf = Vec::from(frozen);
-            buf.truncate(len);
-        } else {
-            buf = Vec::with_capacity(len + tail.len() + 2);
-            buf.extend_from_slice(&frozen[..len]);
-        }
-        buf.extend_from_slice(&tail);
+        buf = append_pair(frozen, app.gw.path, &answer[batch..])?;
     }
+}
+
+fn append_pair(frozen: bytes::Bytes, path: &str, pair: &[V]) -> Result<Vec<u8>> {
+    let len = frozen.len() - 2;
+    let tail = (path != "/v1/messages")
+        .then(|| crate::openai::tool_tail(path, pair))
+        .transpose()?;
+    // Reserve image payloads by string length without walking the base64 bytes.
+    let extra = tail.as_ref().map_or_else(
+        || {
+            pair[1]["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|b| {
+                    std::iter::once(b).chain(b["content"].as_array().into_iter().flatten())
+                })
+                .map(|b| b["source"]["data"].as_str().map_or(0, str::len))
+                .sum::<usize>()
+                + 4096
+        },
+        Vec::len,
+    );
+    let mut buf = if frozen.is_unique() {
+        let mut buf = Vec::from(frozen);
+        buf.truncate(len);
+        buf.reserve(extra + 2);
+        buf
+    } else {
+        let mut buf = Vec::with_capacity(len + extra + 2);
+        buf.extend_from_slice(&frozen[..len]);
+        buf
+    };
+    if let Some(tail) = tail {
+        buf.extend_from_slice(&tail);
+    } else {
+        for message in pair {
+            buf.push(b',');
+            serde_json::to_writer(&mut buf, message)?;
+        }
+    }
+    Ok(buf)
 }
 
 fn result_cost(content: &V) -> usize {

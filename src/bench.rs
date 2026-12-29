@@ -68,3 +68,44 @@ fn upload() {
         );
     }
 }
+
+#[test]
+#[ignore = "serial microbenchmark"]
+fn png_resume_cost() {
+    let (old, raw) = png_history();
+    let sum = Sha256::digest(&old).into();
+    let cache = Cache::default();
+    for resume in [false, true] {
+        let mut samples = Vec::new();
+        for trial in 0..10 {
+            COUNT.store(0, Relaxed);
+            TOTAL.store(0, Relaxed);
+            let start = Instant::now();
+            let p = if resume {
+                Packed::resume(raw.clone(), "s".into(), old.len(), sum).unwrap()
+            } else {
+                // At 3h the old client indexed the entire request and sent gzip.
+                let p = Packed::pack(raw.clone(), "s".into(), cache.clone(), true).unwrap();
+                p.next.as_ref().unwrap().anchors();
+                p
+            };
+            let sample = (
+                start.elapsed().as_micros(),
+                p.bytes.len(),
+                COUNT.load(Relaxed),
+                TOTAL.load(Relaxed),
+            );
+            verify(&p, &old, &raw);
+            assert_eq!(p.previous.is_some(), resume);
+            if trial > 0 {
+                samples.push(sample);
+            }
+        }
+        samples.sort_unstable();
+        println!(
+            "BENCH 3h PNG resume={resume} raw={} (median_us,wire_bytes,rust_allocs,rust_bytes) {:?}",
+            raw.len(),
+            samples[4]
+        );
+    }
+}
