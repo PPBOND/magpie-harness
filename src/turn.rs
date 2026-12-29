@@ -943,8 +943,7 @@ async fn work(
         build(&selected, &[], cold && app.gw.path == "/v1/messages")?;
     let started = std::time::Instant::now();
     let mut turn_output = Some(0u64);
-    const MAX_STEPS: usize = 24;
-    for step in 0..MAX_STEPS {
+    loop {
         if inference.has_changed().unwrap_or(false) {
             let (model, effort) = inference.borrow_and_update().clone();
             if selected.model != model || selected.effort != effort {
@@ -987,7 +986,7 @@ async fn work(
             Ok(())
         })
         .await?;
-        record_usage(app, &selected, &reply, step == 0);
+        record_usage(app, &selected, &reply, answer.is_empty());
         meter.add(&selected.model, &reply.usage);
         turn_output = turn_output
             .zip(reply.output_tokens)
@@ -1070,8 +1069,7 @@ async fn work(
         answer.push(msg);
         streamed.clear();
         let tools_pending = !results.is_empty();
-        if !tools_pending && (step + 1 == MAX_STEPS || !app.busy.lock().unwrap()[&s.id].steering())
-        {
+        if !tools_pending && !app.busy.lock().unwrap()[&s.id].steering() {
             let hint = app.cache.lock().unwrap().latest(&scope);
             if let Some((size, sha, at)) = hint
                 && at >= started
@@ -1130,9 +1128,6 @@ async fn work(
             bail!(
                 "Tool results exceed the estimated context budget. Full results saved. Use /compact before continuing."
             )
-        }
-        if step + 1 == MAX_STEPS {
-            break;
         }
         // Keep the original request intact. New input follows all tool results, in wire order,
         // so the model can revise its plan before asking for any more tools.
@@ -1194,7 +1189,6 @@ async fn work(
         }
         buf.extend_from_slice(&tail);
     }
-    bail!("Reached 24 model calls. Review the tool history before resuming.")
 }
 
 fn result_cost(content: &V) -> usize {

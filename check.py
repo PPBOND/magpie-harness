@@ -76,7 +76,13 @@ class Mock(BaseHTTPRequestHandler):
             return
         if q=="delay":time.sleep(5);return
         if q=="partial":return
-        if q=="multi stage" or (isinstance(last,list) and last[0].get("tool_use_id")=="first-read"):
+        if getattr(self.server,"read_batches",0):
+            block=dict(type="tool_use",id=f"read-{self.server.read_batches}",
+                       name="read_file",input=dict(path="proof.txt"))
+            self.server.read_batches-=1
+            e("content_block_start",index=0,content_block=block)
+            reason="tool_use"
+        elif q=="multi stage" or (isinstance(last,list) and last[0].get("tool_use_id")=="first-read"):
             writing=q!="multi stage"
             block=dict(type="tool_use",id="second-edit" if writing else "first-read",
                 name="edit_file" if writing else "read_file",
@@ -279,6 +285,15 @@ def steering(root,env,server):
         c.prompt(sid,'/memory')
         assert 'only-local' in c.text()
         print('PASS same-turn text, image, tool admission, replay, Stop, unread input and local commands')
+        (root/'proof.txt').write_text('proof')
+        server.read_batches=25
+        before=len(requests)
+        assert c.prompt(sid,'long turn')['stopReason']=='end_turn'
+        assert c.text()=='pong' and len(requests)==before+26
+        results=[req['messages'][-1]['content'][0] for req in requests[before+1:]]
+        assert [b['tool_use_id'] for b in results]==[f'read-{i}' for i in range(25,0,-1)]
+        assert all(not b.get('is_error') and 'proof' in b['content'] for b in results)
+        print('PASS 25 tool batches and final answer in one prompt')
     finally:
         if hasattr(server,'release'): server.release.set()
         c.close()
