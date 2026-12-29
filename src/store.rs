@@ -13,12 +13,14 @@ pub struct Store {
     pub db: Connection,
     root: PathBuf,
 }
+#[derive(Clone)]
 pub struct Session {
     pub id: String,
     pub cwd: String,
     pub model: String,
     pub effort: String,
     pub mode: String,
+    pub directories: Vec<String>,
 }
 pub fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
@@ -48,8 +50,15 @@ impl Store {
  CREATE INDEX IF NOT EXISTS history ON sessions(updated DESC,id);
  CREATE TABLE IF NOT EXISTS permissions(sid TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,mode TEXT NOT NULL CHECK(mode IN ('read-only','auto','full-access')));
  CREATE TABLE IF NOT EXISTS usage(sid TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,used INTEGER NOT NULL);
+ CREATE TABLE IF NOT EXISTS context_report(sid TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,body TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS turns(n INTEGER PRIMARY KEY AUTOINCREMENT,sid TEXT REFERENCES sessions(id) ON DELETE CASCADE,question TEXT NOT NULL,answer TEXT,state TEXT NOT NULL,stamp TEXT NOT NULL);
  CREATE INDEX IF NOT EXISTS timeline ON turns(sid,n);
+ CREATE TABLE IF NOT EXISTS turn_ids(n INTEGER PRIMARY KEY REFERENCES turns(n) ON DELETE CASCADE, turn_id TEXT NOT NULL, user_id TEXT NOT NULL, last_user TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS steer_ids(n INTEGER REFERENCES turns(n) ON DELETE CASCADE,batch INTEGER NOT NULL,block INTEGER NOT NULL,user_id TEXT NOT NULL,edit_id INTEGER NOT NULL,PRIMARY KEY(n,batch,block));
+ CREATE TABLE IF NOT EXISTS file_edits(id INTEGER PRIMARY KEY, sid TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,n INTEGER NOT NULL,path TEXT NOT NULL,before TEXT,after TEXT NOT NULL,state TEXT NOT NULL);
+ CREATE INDEX IF NOT EXISTS by_file_turn ON file_edits(sid,n,id);
+ CREATE TABLE IF NOT EXISTS rewind_stage(sid TEXT REFERENCES sessions(id) ON DELETE CASCADE,path TEXT,before TEXT,after TEXT NOT NULL,edits TEXT NOT NULL,PRIMARY KEY(sid,path));
+ CREATE TABLE IF NOT EXISTS interrupted_output(turn INTEGER PRIMARY KEY REFERENCES turns(n) ON DELETE CASCADE,body TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS prefixes(sid TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,digest BLOB NOT NULL);
  CREATE TABLE IF NOT EXISTS projection(n INTEGER PRIMARY KEY REFERENCES turns(n) ON DELETE CASCADE,body TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS pending_results(turn INTEGER REFERENCES turns(n) ON DELETE CASCADE,idx INTEGER,result TEXT,PRIMARY KEY(turn,idx));
@@ -109,6 +118,7 @@ impl Store {
                     model: r.get(2)?,
                     effort: r.get(3)?,
                     mode: r.get(4)?,
+                    directories: Vec::new(),
                 })
             },
         )?)
@@ -124,8 +134,17 @@ impl Store {
         v["sessions"] = V::Array(rows);
         Ok(v)
     }
-    pub fn begin(&self, id: &str, q: &V, title: &str) -> Result<i64> {
+    pub fn begin(&self, id: &str, q: &V, title: &str, ids: Option<(&str, &str)>) -> Result<i64> {
         let tx = self.db.unchecked_transaction()?;
+        let staged: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM rewind_stage WHERE sid=?1)",
+            [id],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            !staged,
+            "Apply or undo the prepared history edit before sending another prompt"
+        );
         tx.execute(
             "UPDATE sessions SET title=coalesce(title,?2),updated=?3 WHERE id=?1",
             params![id, title, now()],
@@ -135,8 +154,42 @@ impl Store {
             params![id, q.to_string(), now()],
         )?;
         let n = tx.last_insert_rowid();
+        if let Some((turn, user)) = ids {
+            // A late continuation may start a new native row after the logical turn ended.
+            tx.execute(
+                "INSERT INTO turn_ids SELECT ?1,?2,?3,?3 WHERE NOT EXISTS (
+                    SELECT 1 FROM turn_ids JOIN turns USING(n) WHERE sid=?4 AND (turn_id=?2 OR user_id=?3))",
+                params![n, turn, user, id],
+            )?;
+        }
         tx.commit()?;
         Ok(n)
+    }
+    pub fn turn_id(&self, n: i64) -> Result<String> {
+        Ok(self.db.query_row("SELECT coalesce(turn_id,'magpie:'||n) FROM turns LEFT JOIN turn_ids USING(n) WHERE n=?1",[n],|row|row.get(0))?)
+    }
+    pub fn record_steering(
+        &self,
+        n: i64,
+        batch: usize,
+        boundaries: &[(usize, String)],
+    ) -> Result<()> {
+        if boundaries.is_empty() {
+            return Ok(());
+        }
+        let tx = self.db.unchecked_transaction()?;
+        for (block, user) in boundaries {
+            tx.execute(
+                "INSERT INTO steer_ids SELECT ?1,?2,?3,?4,coalesce(max(id),0) FROM file_edits",
+                params![n, i64::try_from(batch)?, i64::try_from(*block)?, user],
+            )?;
+        }
+        tx.execute(
+            "UPDATE turn_ids SET last_user=?2 WHERE n=?1",
+            params![n, boundaries.last().unwrap().1],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
     // Keep the unresolved batch durable before the first effect. A crash must not
     // turn a missing response into permission to repeat the operation.
@@ -159,15 +212,26 @@ impl Store {
                 ],
             )?;
         }
+        Self::write_tail(&tx, n, &answer[split..])?;
+        tx.commit()?;
+        Ok(())
+    }
+    // Steering updates the already staged batch without archiving the previous pair twice.
+    pub fn replace_tail(&self, n: i64, pair: &[V]) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        Self::write_tail(&tx, n, pair)?;
+        tx.commit()?;
+        Ok(())
+    }
+    fn write_tail(tx: &rusqlite::Transaction<'_>, n: i64, pair: &[V]) -> Result<()> {
         tx.execute("DELETE FROM pending_results WHERE turn=?", [n])?;
         ensure!(
             tx.execute(
                 "UPDATE turns SET answer=?1 WHERE n=?2 AND state='pending'",
-                params![serde_json::to_string(&answer[split..])?, n]
+                params![serde_json::to_string(pair)?, n]
             )? == 1,
             "Stale batch"
         );
-        tx.commit()?;
         Ok(())
     }
     pub fn finish(
@@ -177,10 +241,18 @@ impl Store {
         answer: &[V],
         prompt: &str,
         usage: u64,
+        interrupted: &str,
     ) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;
         tx.execute("DELETE FROM pending_results WHERE turn=?", [n])?;
         tx.execute("DELETE FROM staged_pairs WHERE turn=?", [n])?;
+        // Only replay shows this fragment. It must never enter prompts, summaries or cache hints.
+        if !interrupted.is_empty() {
+            tx.execute(
+                "INSERT INTO interrupted_output VALUES(?1,?2)",
+                params![n, interrupted],
+            )?;
+        }
         ensure!(
             tx.execute(
                 "UPDATE turns SET answer=?1,state=?2 WHERE n=?3 AND state='pending'",
@@ -254,7 +326,7 @@ impl Store {
             }
             drop(rows);
             Self::interruption(&mut answer, "interrupted");
-            self.finish(n, "partial", &answer, "", 0)?;
+            self.finish(n, "partial", &answer, "", 0, "")?;
         }
         self.db.execute(
             "UPDATE turns SET state='interrupted' WHERE sid=?1 AND state='pending'",

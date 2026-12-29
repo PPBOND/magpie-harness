@@ -20,6 +20,13 @@ class Server(BaseHTTPRequestHandler):
         first=self.server.calls==1
         if self.server.calls==3:
             return
+        if self.server.calls==4:
+            self.server.received.set()
+            assert self.server.release.wait(10)
+        if self.server.calls==5:
+            history=body.get('input',body.get('messages'))
+            assert history[-1]['role']=='user' and history[-1]['content'][0]['text']=='correction'
+            assert history[-2]['role']=='assistant'
         if self.path.endswith("responses"):
             assert body['store'] is False and body['tools'][0]['name']=='list_files'
             assert {'find','grep','write_file'} <= {tool['name'] for tool in body['tools']}
@@ -27,8 +34,9 @@ class Server(BaseHTTPRequestHandler):
                 assert body['input'][-1]['content'][-1]['image_url'].endswith(PNG)
                 output=[dict(type='function_call',name='read_file',call_id='tool-1',arguments='{"path":"picture.png"}')]
             else:
-                assert body['input'][-1]['type']=='function_call_output' and body['input'][-1]['call_id']=='tool-1'
-                assert body['input'][-1]['output'][0]['image_url'].endswith(PNG)
+                if self.server.calls==2:
+                    assert body['input'][-1]['type']=='function_call_output' and body['input'][-1]['call_id']=='tool-1'
+                    assert body['input'][-1]['output'][0]['image_url'].endswith(PNG)
                 send(dict(type="response.output_text.delta",delta="pong"))
                 output=[dict(type="message",content=[dict(type="output_text",text="pong")])]
             send(dict(type='response.completed',response=dict(status='completed',output=output,usage=dict(total_tokens=18,output_tokens=4))))
@@ -42,8 +50,9 @@ class Server(BaseHTTPRequestHandler):
                 chat(dict(tool_calls=[dict(index=0,id='tool-1',function=dict(name='read_file',arguments='{"path":'))]))
                 chat(dict(tool_calls=[dict(index=0,function=dict(arguments='"picture.png"}'))]),"tool_calls")
             else:
-                assert body['messages'][-2]['role']=='tool' and body['messages'][-2]['tool_call_id']=='tool-1'
-                assert body['messages'][-1]['role']=='user' and body['messages'][-1]['content'][-1]['image_url']['url'].endswith(PNG)
+                if self.server.calls==2:
+                    assert body['messages'][-2]['role']=='tool' and body['messages'][-2]['tool_call_id']=='tool-1'
+                    assert body['messages'][-1]['role']=='user' and body['messages'][-1]['content'][-1]['image_url']['url'].endswith(PNG)
                 chat(dict(content='pong'))
                 chat({},'stop')
             assert body["stream_options"]["include_usage"]
@@ -79,10 +88,24 @@ def test(endpoint,protocol):
                 assert speeds[0]['tokens']==(8 if endpoint.endswith('responses') else 14) and speeds[0]['elapsedMicros']>0
             c.prompt(sid,"truncated",fail=True)
             assert server.calls==3
+            server.received=threading.Event()
+            server.release=threading.Event()
+            for i,txt in enumerate(['first','correction'],800):
+                c.send(dict(id=i,method='session/prompt',params=dict(sessionId=sid,prompt=[dict(type='text',text=txt)])))
+                assert server.received.wait(10)
+            c.call('session/options',{})
+            server.release.set()
+            pending={800,801}
+            while pending:
+                r=c.out.get(timeout=10)
+                if r.get('method')=='session/update': continue
+                assert r['result']['stopReason']=='end_turn'
+                pending.remove(r['id'])
+            assert server.calls==5
         finally:
             c.close()
             server.shutdown()
-        print("PASS",protocol,endpoint,"tool loop, streaming, no resend on truncation")
+        print("PASS",protocol,endpoint,"tool loop, streaming, steering, no resend on truncation")
 
 if __name__=="__main__":
     for endpoint,proto in [('/v1/responses','openai-responses'),('/v1/chat/completions','openai-completions')]:

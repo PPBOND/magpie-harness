@@ -1,5 +1,6 @@
 mod computer;
 mod delta;
+mod history_edit;
 mod images;
 mod mcp;
 mod models;
@@ -14,7 +15,7 @@ mod wire;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value as V, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     env,
     io::Write,
     path::PathBuf,
@@ -26,6 +27,7 @@ use tokio::{
     sync::{oneshot, watch},
 };
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const MAX_INPUT: u64 = 32 * 1024 * 1024;
 const DEFAULT_MODEL: &str = "claude/claude-opus-5-6";
 const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 struct Approval {
@@ -44,10 +46,29 @@ struct Active {
     cancel: Option<oneshot::Sender<()>>,
     closing: Vec<V>,
     mode: watch::Sender<String>,
+    inference: watch::Sender<(String, String)>,
     // The turn runs its tools serially, so only one can wait for input.
     approval: Option<Approval>,
+    pending: VecDeque<FollowUp>,
+    pending_bytes: u64,
+    injected: Vec<V>,
+}
+struct FollowUp {
+    id: V,
+    input: turn::Input,
+    bytes: u64,
+    steering_call: bool,
 }
 impl Active {
+    // Local commands keep their own semantics. Never send a note or a history query to a model.
+    fn steering(&self) -> bool {
+        self.pending.front().is_some_and(|next| !next.input.local())
+    }
+    fn pop(&mut self) -> Option<FollowUp> {
+        let next = self.pending.pop_front()?;
+        self.pending_bytes -= next.bytes;
+        Some(next)
+    }
     fn retire_approval(&mut self, session: &str, mode: Option<&str>) -> Result<()> {
         if let Some(approval) = self.approval.take() {
             let approved = mode == Some("full-access")
@@ -79,12 +100,20 @@ struct App {
     output_limit: Option<u64>,
     cache: delta::Cache,
     busy: Mutex<HashMap<String, Active>>,
+    directories: Mutex<HashMap<String, Vec<String>>>,
+    side_questions: Mutex<HashMap<(String, String), oneshot::Sender<()>>>,
     /// The MCP servers of each attached session that has any.
     mcp: Mutex<HashMap<String, Arc<mcp::Servers>>>,
     /// Tools and exact commands the user always allows, by attached session.
     granted: Mutex<HashMap<String, HashSet<String>>>,
 }
 impl App {
+    fn with_directories(&self, mut s: Session) -> Session {
+        if let Some(paths) = self.directories.lock().unwrap().get(&s.id) {
+            s.directories.clone_from(paths);
+        }
+        s
+    }
     /// Puts a session's servers in place of those it had, which end on their own.
     fn attach(&self, id: &str, servers: Option<Arc<mcp::Servers>>) {
         let mut all = self.mcp.lock().unwrap();
@@ -130,7 +159,7 @@ fn options(app: &App, model: &str, effort: &str, mode: &str) -> V {
     if let Some(info) = app.models.iter().find(|m| m.id == model)
         && !info.levels.is_empty()
     {
-        v.push(json!({"id":"effort","name":"Reasoning","category":"thought_level","type":"select","currentValue":info.effort(effort),"options":info.levels.iter().map(|v|json!({"value":v,"name":v})).collect::<Vec<_>>() }))
+        v.push(effort_option(info, effort))
     }
     v.push(json!({"id":"mode","name":"Permissions","category":"mode","type":"select","currentValue":mode,
         "options":[
@@ -140,6 +169,10 @@ fn options(app: &App, model: &str, effort: &str, mode: &str) -> V {
             {"value":"full-access","name":"Full Access","description":"Allow PowerShell, desktop capture and input, and MCP tools without asking. File tools may access other directories."}
         ]}));
     json!({"configOptions":v})
+}
+fn effort_option(model: &models::Model, effort: &str) -> V {
+    json!({"id":"effort","name":"Reasoning","category":"thought_level","type":"select",
+        "currentValue":model.effort(effort),"options":model.levels.iter().map(|level|json!({"value":level,"name":level})).collect::<Vec<_>>()})
 }
 fn session_info(app: &App, s: &Session) -> V {
     let mut v = options(app, &s.model, &s.effort, &s.mode);
@@ -166,9 +199,97 @@ fn command(
     let cwd = || project(p["cwd"].as_str().context("Missing project directory")?);
     match method {
         "initialize" => Ok(
-            json!({"protocolVersion":1,"agentInfo":{"name":"arco-magpie","title":"Magpie","version":VERSION},"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true},"mcpCapabilities":{"http":true,"sse":false},"sessionCapabilities":{"list":{},"resume":{},"options":{},"close":{},"delete":{}}},"authMethods":[]}),
+            json!({"protocolVersion":1,"agentInfo":{"name":"arco-magpie","title":"Magpie","version":VERSION},"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"midTurnInput":true},"mcpCapabilities":{"http":true,"sse":false},"sessionCapabilities":{"list":{},"resume":{},"options":{},"close":{},"delete":{},"fork":{},"additionalDirectories":{},"_meta":{"arco.dev/historyEdit":true,"arco.dev/sideQuestion":true,"arco.dev/contextReport":true,"arco.dev/planLimits":true,"arco.dev/usageHistory":true}}},"authMethods":[],"_meta":{"steering":{"supported":true}}}),
         ),
-        "session/options" => Ok(options(app, &app.models[0].id, &app.effort, "auto")),
+        "session/options" => {
+            let mut response = options(app, &app.models[0].id, &app.effort, "auto");
+            let efforts = app
+                .models
+                .iter()
+                .map(|model| {
+                    (
+                        model.id.clone(),
+                        if model.levels.is_empty() {
+                            V::Null
+                        } else {
+                            effort_option(model, &app.effort)
+                        },
+                    )
+                })
+                .collect::<serde_json::Map<_, _>>();
+            response["_meta"] = json!({"arco.dev/modelEfforts":efforts});
+            Ok(response)
+        }
+        "_magpie/session/context" => {
+            let source = db.get(id)?;
+            ensure!(cwd()? == source.cwd, "Session belongs to another project");
+            let saved =
+                db.db
+                    .query_row("SELECT body FROM context_report WHERE sid=?1", [id], |r| {
+                        r.get::<_, String>(0)
+                    });
+            match saved {
+                Ok(saved) => Ok(serde_json::from_str(&saved)?),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(V::Null),
+                Err(error) => Err(error.into()),
+            }
+        }
+        "_magpie/session/editPoint" => {
+            let source = db.get(id)?;
+            ensure!(cwd()? == source.cwd, "Session belongs to another project");
+            db.edit_point(id, &p["ref"], &p["text"], &p["occurrence"])
+        }
+        "session/fork"
+        | "_magpie/session/rollback"
+        | "_magpie/session/rewindFiles"
+        | "_magpie/session/unstage" => {
+            let _lease = db.lease(id)?;
+            let source = db.get(id)?;
+            let owner = if method == "_magpie/session/rewindFiles" && p["cwd"].is_null() {
+                attached.get(id) == Some(&source.cwd)
+            } else {
+                cwd()? == source.cwd
+            };
+            ensure!(owner, "Session belongs to another project");
+            db.recover(id)?;
+            match method {
+                "session/fork" => {
+                    let servers = mcp::Servers::parse(&p["mcpServers"], &source.cwd)?;
+                    let additional = directories(&p["additionalDirectories"], &source.cwd)?;
+                    let native = p["turnId"].as_str();
+                    let extension = p["_meta"]["jetbrains"]["air"]["fork"]["messageId"].as_str();
+                    let until = match (native,extension) {
+                        (Some(turn),_) => Some(turn),
+                        (None,Some(message)) => Some(message.rsplit_once(":answer:").context("The fork message is no longer present. Reopen the conversation.")?.0),
+                        _ => None
+                    };
+                    let copy = db.fork_session(&source, until)?;
+                    app.directories
+                        .lock()
+                        .unwrap()
+                        .insert(copy.id.clone(), additional);
+                    app.attach(&copy.id, servers);
+                    attached.insert(copy.id.clone(), source.cwd);
+                    Ok(session_info(app, &copy))
+                }
+                "_magpie/session/rollback" => {
+                    db.rollback(id, &p["beforeTurnId"], &p["lastSeenUserMessageId"])?;
+                    app.cache.lock().unwrap().forget(&id.replace('-', ""));
+                    Ok(json!({}))
+                }
+                "_magpie/session/unstage" => {
+                    tools::unstage(&db, &source)?;
+                    Ok(json!({}))
+                }
+                _ => history_edit::rewind(
+                    &db,
+                    &source,
+                    &p["userMessageId"],
+                    p["dryRun"] == true,
+                    p["stage"] == true,
+                ),
+            }
+        }
         "session/list" => {
             let offset = p["cursor"].as_str().unwrap_or("0").parse::<i64>()?;
             ensure!((0..i64::MAX - 51).contains(&offset), "Invalid cursor");
@@ -177,6 +298,7 @@ fn command(
         }
         "session/new" | "session/load" | "session/resume" => {
             let path = cwd()?;
+            let additional = directories(&p["additionalDirectories"], &path)?;
             let servers = mcp::Servers::parse(&p["mcpServers"], &path)?;
             let s = if method == "session/new" {
                 db.new_session(&path, &app.models[0].id, &app.effort)?
@@ -191,6 +313,10 @@ fn command(
                 s
             };
             app.attach(&s.id, servers);
+            app.directories
+                .lock()
+                .unwrap()
+                .insert(s.id.clone(), additional);
             attached.insert(s.id.clone(), path);
             Ok(session_info(app, &s))
         }
@@ -203,14 +329,13 @@ fn command(
                     .execute("DELETE FROM sessions WHERE id=?1 AND title IS NULL", [id])?;
             }
             attached.remove(id);
+            app.directories.lock().unwrap().remove(id);
             app.attach(id, None);
             app.cache.lock().unwrap().forget(&id.replace('-', ""));
             Ok(json!({}))
         }
         "session/set_model" | "session/set_config_option" => {
-            let running = method == "session/set_config_option"
-                && p["configId"] == "mode"
-                && app.busy.lock().unwrap().contains_key(id);
+            let running = app.busy.lock().unwrap().contains_key(id);
             let _guard = if running { None } else { Some(db.lease(id)?) };
             let s = db.get(id)?;
             ensure!(attached.get(id) == Some(&s.cwd), "Load session first");
@@ -241,12 +366,29 @@ fn command(
                 }
             }
             let s = db.get(id)?;
+            if running
+                && k != "mode"
+                && let Some(active) = app.busy.lock().unwrap().get(id)
+            {
+                active.inference.send_if_modified(|selected| {
+                    if selected.0 == s.model && selected.1 == s.effort {
+                        return false;
+                    }
+                    *selected = (s.model.clone(), s.effort.clone());
+                    true
+                });
+            }
             Ok(options(app, &s.model, &s.effort, &s.mode))
         }
         _ => bail!("Unsupported method"),
     }
 }
-fn dispatch(app: &Arc<App>, mut req: V, attached: &mut HashMap<String, String>) -> Result<()> {
+fn dispatch(
+    app: &Arc<App>,
+    mut req: V,
+    attached: &mut HashMap<String, String>,
+    bytes: u64,
+) -> Result<()> {
     let id = req["id"].take();
     if req.get("method").is_none() {
         if let Some(k) = id.as_str()
@@ -279,11 +421,24 @@ fn dispatch(app: &Arc<App>, mut req: V, attached: &mut HashMap<String, String>) 
         }
         return Ok(());
     }
+    if method == "_magpie/session/cancelSideQuestion" {
+        if let Some(key) = p["requestId"].as_str()
+            && let Some(cancel) = app
+                .side_questions
+                .lock()
+                .unwrap()
+                .remove(&(sid.into(), key.into()))
+        {
+            let _ = cancel.send(());
+        }
+        return Ok(());
+    }
     if method == "session/close"
         && let Some(active) = app.busy.lock().unwrap().get_mut(sid)
     {
         active.stop(sid)?;
         attached.remove(sid);
+        app.directories.lock().unwrap().remove(sid);
         if !id.is_null() {
             active.closing.push(id);
         }
@@ -292,7 +447,109 @@ fn dispatch(app: &Arc<App>, mut req: V, attached: &mut HashMap<String, String>) 
     if id.is_null() {
         return Ok(());
     }
+    if method == "_magpie/account/limits" {
+        let app = app.clone();
+        tokio::spawn(async move {
+            let _ = reply(id, models::quota(&app.gw).await);
+        });
+        return Ok(());
+    }
+    if method == "_session/steering" {
+        let input = match turn::input(&p["prompt"], &p["_meta"]["arco.dev/history"]) {
+            Ok(input) => input,
+            Err(error) => return reply(id, Err(error)),
+        };
+        let mut running = app.busy.lock().unwrap();
+        let Some(active) = running
+            .get_mut(sid)
+            .filter(|active| active.cancel.is_some() && attached.contains_key(sid))
+        else {
+            return reply(id, Ok(json!({"outcome":"promptRequired"})));
+        };
+        if active.pending.len() >= 32 || active.pending_bytes + bytes > MAX_INPUT {
+            return reply(
+                id,
+                Err(anyhow::anyhow!(
+                    "Too much pending input. No prompt was sent."
+                )),
+            );
+        }
+        active.pending_bytes += bytes;
+        active.pending.push_back(FollowUp {
+            id,
+            input,
+            bytes,
+            steering_call: true,
+        });
+        return Ok(());
+    }
+    if method == "_magpie/session/sideQuestion" {
+        let start = (|| -> Result<_> {
+            let key = p["requestId"]
+                .as_str()
+                .filter(|v| !v.is_empty() && v.len() <= 80)
+                .context("Missing side question request ID")?;
+            let question = p["question"]
+                .as_str()
+                .filter(|v| !v.trim().is_empty() && v.len() <= 128 * 1024)
+                .context("Invalid side question")?;
+            let db = app.store.lock().unwrap();
+            let source = db.get(sid)?;
+            ensure!(attached.get(sid) == Some(&source.cwd), "Load session first");
+            let mut active = app.side_questions.lock().unwrap();
+            let key = (sid.to_owned(), key.to_owned());
+            ensure!(
+                active.len() < 8 && !active.contains_key(&key),
+                "Side question limit reached"
+            );
+            let (tx, rx) = oneshot::channel();
+            active.insert(key.clone(), tx);
+            Ok((key, source, question.to_owned(), rx))
+        })();
+        let (key, source, question, rx) = match start {
+            Ok(start) => start,
+            Err(error) => return reply(id, Err(error)),
+        };
+        let app = app.clone();
+        tokio::spawn(async move {
+            let source = Arc::new(source);
+            let result = tokio::select! {
+                biased;
+                _=rx => Err(anyhow::anyhow!("Side question cancelled")),
+                answer=turn::side_question(&app, &source, &question) => answer.map(|answer| json!({"answer":answer})),
+            };
+            app.side_questions.lock().unwrap().remove(&key);
+            let _ = reply(id, result);
+        });
+        return Ok(());
+    }
     if method == "session/prompt" {
+        let input = match turn::input(&p["prompt"], &p["_meta"]["arco.dev/history"]) {
+            Ok(input) => input,
+            Err(e) => return reply(id, Err(e)),
+        };
+        // Only this process's attached session can join its own lease.
+        if let Some(active) = app.busy.lock().unwrap().get_mut(sid) {
+            if active.cancel.is_none() || !attached.contains_key(sid) {
+                return unread(id);
+            }
+            if active.pending.len() >= 32 || active.pending_bytes + bytes > MAX_INPUT {
+                return reply(
+                    id,
+                    Err(anyhow::anyhow!(
+                        "Too much pending input. No prompt was sent."
+                    )),
+                );
+            }
+            active.pending_bytes += bytes;
+            active.pending.push_back(FollowUp {
+                id,
+                input,
+                bytes,
+                steering_call: false,
+            });
+            return Ok(());
+        }
         let start = (|| -> Result<_> {
             let db = app.store.lock().unwrap();
             let guard = db.lease(sid)?;
@@ -305,7 +562,7 @@ fn dispatch(app: &Arc<App>, mut req: V, attached: &mut HashMap<String, String>) 
                 attached.get(sid) == Some(&s.cwd) && project(&s.cwd)? == s.cwd,
                 "Load the original project before sending"
             );
-            Ok((guard, s))
+            Ok((guard, app.with_directories(s)))
         })();
         let (guard, s) = match start {
             Ok(v) => v,
@@ -317,34 +574,91 @@ fn dispatch(app: &Arc<App>, mut req: V, attached: &mut HashMap<String, String>) 
             return reply(id, Err(anyhow::anyhow!("Busy; no prompt was sent")));
         }
         let (mode_sender, mode) = watch::channel(s.mode.clone());
+        let (inference_sender, inference) = watch::channel((s.model.clone(), s.effort.clone()));
         busy.insert(
             s.id.clone(),
             Active {
                 cancel: Some(tx),
                 closing: vec![],
                 mode: mode_sender,
+                inference: inference_sender,
                 approval: None,
+                pending: VecDeque::new(),
+                pending_bytes: 0,
+                injected: Vec::new(),
             },
         );
         drop(busy);
         let app = app.clone();
-        let mut p = p;
         tokio::spawn(async move {
             let s = Arc::new(s);
-            let result = turn::prompt(&app, &s, p["prompt"].take(), rx, &mode).await;
-            let closed = {
+            let (mut id, mut input, mut cancel) = (id, input, rx);
+            let (active, result, meter) = loop {
+                let mut meter = turn::Meter::default();
+                let result = turn::prompt(
+                    &app,
+                    &s,
+                    input,
+                    &mut cancel,
+                    &mode,
+                    inference.clone(),
+                    &mut meter,
+                )
+                .await;
                 let mut running = app.busy.lock().unwrap();
-                let closed = running.remove(&s.id).unwrap().closing;
-                if !closed.is_empty() {
+                let active = running.get_mut(&s.id).unwrap();
+                // Every joined request receives a response even if persistence or encoding fails.
+                for prompt in active.injected.drain(..) {
+                    if prompt.is_null() {
+                        continue;
+                    }
+                    let reason = result.as_ref().copied().unwrap_or("error");
+                    let _ = reply(prompt, Ok(json!({"stopReason":reason})));
+                }
+                // A command or an input that raced the last model response still owns a
+                // prompt. Check it under the same lock that retires the session lease.
+                if matches!(result, Ok("end_turn"))
+                    && active.cancel.is_some()
+                    && active
+                        .pending
+                        .front()
+                        .is_some_and(|next| !next.steering_call)
+                    && let Some(next) = active.pop()
+                {
+                    if !id.is_null() {
+                        let _ = reply(
+                            id,
+                            Ok(json!({"stopReason":"end_turn","_meta":{"quota":meter.quota()}})),
+                        );
+                    }
+                    id = next.id;
+                    input = next.input;
+                    continue;
+                }
+                let active = running.remove(&s.id).unwrap();
+                if !active.closing.is_empty() {
                     app.attach(&s.id, None);
                     app.cache.lock().unwrap().forget(&s.id.replace('-', ""));
                 }
                 drop(guard);
-                closed
+                break (active, result, meter);
             };
+            for next in active.pending {
+                if next.steering_call {
+                    let _ = reply(next.id, Ok(json!({"outcome":"promptRequired"})));
+                } else {
+                    let _ = unread(next.id);
+                }
+            }
             let persisted = result.is_ok();
-            let _ = reply(id, result.map(|reason| json!({"stopReason":reason})));
-            for close in closed {
+            if !id.is_null() {
+                let _ = reply(
+                    id,
+                    result
+                        .map(|reason| json!({"stopReason":reason,"_meta":{"quota":meter.quota()}})),
+                );
+            }
+            for close in active.closing {
                 let _ = reply(
                     close,
                     if persisted {
@@ -361,7 +675,7 @@ fn dispatch(app: &Arc<App>, mut req: V, attached: &mut HashMap<String, String>) 
     }
     let answer = command(app, &method, &p, attached);
     let opened = match (&answer, method.as_str()) {
-        (Ok(v), "session/new" | "session/load" | "session/resume") => {
+        (Ok(v), "session/new" | "session/load" | "session/resume" | "session/fork") => {
             v["sessionId"].as_str().map(str::to_owned)
         }
         _ => None,
@@ -375,6 +689,33 @@ fn dispatch(app: &Arc<App>, mut req: V, attached: &mut HashMap<String, String>) 
         )?;
     }
     Ok(())
+}
+fn directories(value: &V, primary: &str) -> Result<Vec<String>> {
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let paths = value.as_array().context("Invalid additionalDirectories")?;
+    ensure!(paths.len() <= 32, "Too many additional directories");
+    let private = home()?.canonicalize()?;
+    let mut accepted = Vec::new();
+    for value in paths {
+        let dir = project(value.as_str().context("Invalid directory")?)?;
+        ensure!(
+            !PathBuf::from(&dir).canonicalize()?.starts_with(&private),
+            "Plugin data is private"
+        );
+        if dir != primary && !accepted.contains(&dir) {
+            accepted.push(dir);
+        }
+    }
+    Ok(accepted)
+}
+
+fn unread(id: V) -> Result<()> {
+    reply(
+        id,
+        Ok(json!({"stopReason":"cancelled","_meta":{"arco.dev/unread":true}})),
+    )
 }
 /// Where all profiles keep their data, none of which the file tools may touch.
 fn home() -> Result<PathBuf> {
@@ -512,6 +853,8 @@ async fn serve(quota: bool) -> Result<()> {
         output_limit,
         cache: Default::default(),
         busy: Default::default(),
+        directories: Default::default(),
+        side_questions: Default::default(),
         mcp: Default::default(),
         granted: Default::default(),
     });
@@ -528,16 +871,15 @@ async fn serve(quota: bool) -> Result<()> {
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        const LIMIT: u64 = 32 * 1024 * 1024;
         if (&mut reader)
-            .take(LIMIT + 1)
+            .take(MAX_INPUT + 1)
             .read_until(b'\n', &mut buf)
             .await?
             == 0
         {
             break;
         }
-        if buf.len() > LIMIT as usize {
+        if buf.len() > MAX_INPUT as usize {
             if !buf.ends_with(b"\n") {
                 loop {
                     let data = reader.fill_buf().await?;
@@ -560,7 +902,9 @@ async fn serve(quota: bool) -> Result<()> {
             continue;
         }
         match serde_json::from_slice(&buf) {
-            Ok(v) if matches!(v, V::Object(_)) => dispatch(&app, v, &mut attached)?,
+            Ok(v) if matches!(v, V::Object(_)) => {
+                dispatch(&app, v, &mut attached, buf.len() as u64)?
+            }
             _ => send(
                 json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Malformed JSON-RPC input"}}),
             )?,

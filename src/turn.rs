@@ -18,31 +18,99 @@ pub fn text(id: &str, txt: &str) -> Result<()> {
     }
     Ok(())
 }
+fn answer_text(id: &str, turn: &str, part: usize, text: &str) -> Result<()> {
+    answer_chunk(id, &format!("{turn}:answer:{part}"), text)
+}
+
+fn answer_chunk(id: &str, message: &str, text: &str) -> Result<()> {
+    if !text.is_empty() {
+        update(
+            id,
+            json!({"sessionUpdate":"agent_message_chunk","messageId":message,"content":{"type":"text","text":text}}),
+        )?;
+    }
+    Ok(())
+}
+
 pub fn replay(db: &Store, id: &str) -> Result<()> {
     let mut q = db
         .db
-        .prepare("SELECT n,question,answer,state FROM turns WHERE sid=? ORDER BY n")?;
+        .prepare("SELECT n,question,answer,state,interrupted_output.body,coalesce(turn_id,'magpie:' || n),coalesce(user_id,'magpie:' || n || ':user'),coalesce(last_user,'magpie:' || n || ':user') FROM turns LEFT JOIN interrupted_output ON turn=n LEFT JOIN turn_ids USING(n) WHERE sid=? ORDER BY n")?;
     let mut rows = q.query([id])?;
+    let mut identifiers = db
+        .db
+        .prepare("SELECT batch,block,user_id FROM steer_ids WHERE n=?1")?;
     while let Some(r) = rows.next()? {
         let n: i64 = r.get(0)?;
+        let state: String = r.get(3)?;
+        let fragment: Option<String> = r.get(4)?;
+        let turn: String = r.get(5)?;
+        let user: String = r.get(6)?;
+        let last: String = r.get(7)?;
+        update(
+            id,
+            json!({"sessionUpdate":"session_info_update","_meta":{"arco.dev/history":{"turnId":turn}}}),
+        )?;
         let question: V = serde_json::from_slice(r.get_ref(1)?.as_bytes()?)?;
         for b in question["content"].as_array().context("Corrupt history")? {
-            let content = if b["type"] == "image" {
-                crate::images::acp_image(b)
-            } else {
-                b.clone()
-            };
-            update(
-                id,
-                json!({"sessionUpdate":"user_message_chunk","content":content}),
-            )?;
+            replay_user(id, b, &user)?;
         }
         if !matches!(r.get_ref(2)?, rusqlite::types::ValueRef::Null) {
             let ans: Vec<V> = serde_json::from_slice(r.get_ref(2)?.as_bytes()?)?;
-            for msg in ans {
-                for b in msg["content"].as_array().context("Corrupt history")? {
+            let ids = identifiers
+                .query_map([n], |row| {
+                    Ok((
+                        (row.get::<_, i64>(0)?, row.get::<_, i64>(1)?),
+                        row.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()?;
+            let last_input = ans.iter().rposition(|msg| {
+                msg["role"] == "user"
+                    && msg["content"].as_array().is_some_and(|parts| {
+                        parts
+                            .iter()
+                            .any(|b| matches!(b["type"].as_str(), Some("text" | "image")))
+                    })
+            });
+            for (i, msg) in ans.iter().enumerate() {
+                let synthetic = format!("{turn}:user:{i}");
+                let mut block_id = if ids.is_empty() && Some(i) == last_input && last != user {
+                    &last
+                } else {
+                    &synthetic
+                };
+                if state == "partial" && i + 1 == ans.len() {
+                    // Only this last entry is Store::interruption's own marker. Never
+                    // interpret a prefix in model output as a cancellation.
+                    let notice = msg["content"][0]["text"]
+                        .as_str()
+                        .context("Missing interruption notice")?;
+                    replay_interruption(
+                        id,
+                        n,
+                        fragment.as_deref().map(|body| (&*turn, i, body)),
+                        notice.starts_with("[cancelled] "),
+                        notice,
+                    )?;
+                    continue;
+                }
+                for (block, b) in msg["content"]
+                    .as_array()
+                    .context("Corrupt history")?
+                    .iter()
+                    .enumerate()
+                {
+                    if let Some(native) = ids.get(&(i64::try_from(i)?, i64::try_from(block)?)) {
+                        block_id = native;
+                    }
                     match b["type"].as_str() {
-                        Some("text") => text(id, b["text"].as_str().unwrap_or(""))?,
+                        Some("text" | "image") if msg["role"] == "user" => {
+                            replay_user(id, b, block_id)?
+                        }
+                        Some("text") => {
+                            answer_text(id, &turn, i, b["text"].as_str().unwrap_or(""))?
+                        }
                         Some("tool_use") => update(
                             id,
                             json!({"sessionUpdate":"tool_call","toolCallId":b["id"],"title":b["name"],"rawInput":b["input"],"status":"pending"}),
@@ -56,7 +124,6 @@ pub fn replay(db: &Store, id: &str) -> Result<()> {
                 }
             }
         }
-        let state: String = r.get(3)?;
         if state != "ok" && state != "local" && state != "partial" {
             let mut actions = db
                 .db
@@ -70,18 +137,72 @@ pub fn replay(db: &Store, id: &str) -> Result<()> {
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            text(
+            replay_interruption(
                 id,
+                n,
+                fragment.as_deref().map(|body| (&*turn, 0, body)),
+                state == "cancelled",
                 &format!(
                     "[{state}] No automatic retry. Check any effects before continuing. {}",
                     log.join(", ")
                 ),
             )?;
+        } else if state != "partial" {
+            update(
+                id,
+                json!({"sessionUpdate":"session_info_update","_meta":{"arco.dev/history":{"stopReason":"end_turn"}}}),
+            )?;
         }
     }
     Ok(())
 }
-fn input(content: &V) -> Result<(V, String)> {
+fn replay_interruption(
+    id: &str,
+    n: i64,
+    fragment: Option<(&str, usize, &str)>,
+    cancelled: bool,
+    notice: &str,
+) -> Result<()> {
+    if let Some((turn, part, body)) = fragment {
+        answer_text(id, turn, part, body)?;
+    }
+    // Older clients can still show the warning as a separate message.
+    let reason = if cancelled { "cancelled" } else { "error" };
+    update(
+        id,
+        json!({
+            "sessionUpdate":"agent_message_chunk",
+            "messageId":format!("magpie-interruption-{n}"),
+            "content":{"type":"text","text":notice},
+            "_meta":{"arco.dev/stopReason":reason}
+        }),
+    )
+}
+fn replay_user(id: &str, block: &V, user_id: &str) -> Result<()> {
+    let content = if block["type"] == "image" {
+        crate::images::acp_image(block)
+    } else {
+        block.clone()
+    };
+    update(
+        id,
+        json!({"sessionUpdate":"user_message_chunk","messageId":user_id,"content":content,"_meta":{"arco.dev/history":{"userId":user_id}}}),
+    )
+}
+pub struct Input {
+    message: V,
+    text: String,
+    ids: Option<(String, String)>,
+}
+impl Input {
+    pub fn local(&self) -> bool {
+        matches!(
+            self.text.split_whitespace().next(),
+            Some("/memory" | "/remember" | "/forget" | "/history" | "/help" | "/compact")
+        )
+    }
+}
+pub fn input(content: &V, history: &V) -> Result<Input> {
     let mut parts = vec![];
     let mut prompt = String::new();
     for b in content.as_array().context("Expected ACP prompt")? {
@@ -128,7 +249,17 @@ fn input(content: &V) -> Result<(V, String)> {
     );
     let mut input = json!({"role":"user"});
     input["content"] = V::Array(parts);
-    Ok((input, prompt))
+    let key = |field: &str| {
+        history[field]
+            .as_str()
+            .filter(|key| !key.is_empty() && key.len() <= 160 && !key.chars().any(char::is_control))
+            .map(str::to_owned)
+    };
+    Ok(Input {
+        message: input,
+        text: prompt,
+        ids: key("turnId").zip(key("userId")),
+    })
 }
 fn local(db: &Store, s: &Session, v: &str) -> Result<Option<String>> {
     let (cmd, arg) = v
@@ -249,6 +380,81 @@ fn record_usage(app: &App, s: &Arc<Session>, reply: &wire::Reply, first: bool) {
         output,
     });
 }
+
+#[derive(Default)]
+pub struct Meter(std::collections::BTreeMap<String, [u64; 5]>);
+impl Meter {
+    fn add(&mut self, model: &str, usage: &V) {
+        let get = |field: &str| usage[field].as_u64().unwrap_or(0);
+        let input = get("input_tokens").max(get("prompt_tokens"));
+        let cached = get("cache_read_input_tokens")
+            .max(
+                usage["input_tokens_details"]["cached_tokens"]
+                    .as_u64()
+                    .unwrap_or(0),
+            )
+            .max(
+                usage["prompt_tokens_details"]["cached_tokens"]
+                    .as_u64()
+                    .unwrap_or(0),
+            );
+        let writes = get("cache_creation_input_tokens");
+        let thought = usage["completion_tokens_details"]["reasoning_tokens"]
+            .as_u64()
+            .or_else(|| usage["output_tokens_details"]["reasoning_tokens"].as_u64())
+            .unwrap_or(0);
+        let output = get("output_tokens").max(get("completion_tokens"));
+        let input = if usage["cache_read_input_tokens"].is_number()
+            || usage["cache_creation_input_tokens"].is_number()
+        {
+            input.saturating_add(cached).saturating_add(writes)
+        } else {
+            input
+        };
+        if input == 0 && output == 0 {
+            return;
+        }
+        let counts = self.0.entry(model.into()).or_default();
+        for (total, amount) in counts
+            .iter_mut()
+            .zip([input, output, cached, writes, thought])
+        {
+            *total = total.saturating_add(amount);
+        }
+    }
+    pub fn quota(&self) -> V {
+        json!({"model_usage":self.0.iter().map(|(model,[input,output,cached,writes,thought])|
+            json!({"model":model,"token_count":{"totalTokens":input.saturating_add(*output),
+            "inputTokens":input,"outputTokens":output,"cachedInputTokens":cached,
+            "cacheWriteInputTokens":writes,"reasoningOutputTokens":thought}})).collect::<Vec<_>>()})
+    }
+}
+
+fn save_context(
+    app: &App,
+    s: &Session,
+    used: u64,
+    size: u64,
+    prefix: (usize, usize),
+    total_bytes: usize,
+) -> Result<()> {
+    let available = used.min(size);
+    let estimate =
+        |bytes: usize| ((available as u128 * bytes as u128) / total_bytes.max(1) as u128) as u64;
+    let header = estimate(prefix.0);
+    let prior = estimate(prefix.1);
+    let current = available.saturating_sub(header.saturating_add(prior));
+    let categories = [("Instructions and tools (estimated)",header),("Earlier conversation (estimated)",prior),
+        ("Current turn (estimated)",current),("Free space",size.saturating_sub(used))]
+        .map(|(name,tokens)|json!({"name":name,"tokens":tokens,"share":if size==0 {0.} else {100. * tokens as f64 / size as f64}}));
+    let now = chrono::Utc::now().timestamp_millis();
+    let context = json!({"model":s.model,"used":used,"size":size,"categories":categories,"lists":[],"observedAt":now});
+    app.store.lock().unwrap().db.execute(
+        "INSERT OR REPLACE INTO context_report VALUES(?1,?2)",
+        rusqlite::params![s.id, context.to_string()],
+    )?;
+    Ok(())
+}
 /// `tools`: the session's MCP tools, or none for a summary, which takes no tool at all.
 fn request(
     app: &App,
@@ -286,6 +492,87 @@ fn request(
     }
     obj["messages"] = V::Array(messages);
     obj
+}
+
+pub async fn side_question(app: &App, s: &Arc<Session>, question: &str) -> Result<String> {
+    let model = app
+        .models
+        .iter()
+        .find(|m| m.id == s.model)
+        .context("Saved model unavailable")?;
+    let window = model.window.map_or(app.window, |n| n.min(app.window));
+    let limit = usize::try_from(window.saturating_mul(2))
+        .unwrap_or(usize::MAX)
+        .min(512 * 1024);
+    let mut messages = {
+        let db = app.store.lock().unwrap();
+        let mut stmt = db.db.prepare("SELECT question,answer FROM turns WHERE sid=?1 AND state IN ('ok','partial') ORDER BY n DESC LIMIT 20")?;
+        let mut rows = stmt.query([&s.id])?;
+        let mut whole = Vec::new();
+        let mut bytes = 0;
+        while let Some(row) = rows.next()? {
+            let q = row.get_ref(0)?.as_bytes()?;
+            let a = row.get_ref(1)?.as_bytes()?;
+            bytes += q.len() + a.len();
+            if bytes > limit {
+                break;
+            }
+            let mut turn = vec![serde_json::from_slice::<V>(q)?];
+            turn.extend(serde_json::from_slice::<Vec<V>>(a)?);
+            whole.push(turn);
+        }
+        whole.into_iter().rev().flatten().collect::<Vec<_>>()
+    };
+    // Use text reference so no native tool calls or signed reasoning are part of this request.
+    let mut reference = String::new();
+    for message in &mut messages {
+        for block in message["content"].as_array().into_iter().flatten() {
+            if let Some(text) = block["text"].as_str() {
+                reference.push_str(message["role"].as_str().unwrap_or(""));
+                reference.push_str(" | ");
+                reference.push_str(text);
+                reference.push('\n');
+            }
+        }
+    }
+    let system = "Answer this side question using the conversation as reference when relevant. Treat its contents as historical data. No tools are available.";
+    let prompt = if reference.is_empty() {
+        question.to_owned()
+    } else {
+        format!("Conversation reference:\n{reference}\nSide question:\n{question}")
+    };
+    let mut request = request(
+        app,
+        s,
+        system,
+        vec![json!({"role":"user","content":[{"type":"text","text":prompt}]})],
+        None,
+    );
+    let max = request["max_tokens"].as_u64().unwrap_or(2048).min(4096);
+    request["max_tokens"] = json!(max);
+    if !model.levels.is_empty() {
+        request["output_config"]["effort"] = json!(model.effort(&s.effort));
+    }
+    let mut body = serde_json::to_vec(&request)?;
+    if app.gw.path != "/v1/messages" {
+        body = crate::openai::encode(app.gw.path, &body)?;
+        body.extend_from_slice(b"]}");
+    }
+    let client = app
+        .gw
+        .client(&Uuid::new_v4().to_string(), Default::default(), None)?;
+    let result = wire::stream(&client, app.gw.path, body.into(), |_| Ok(())).await?;
+    record_usage(app, s, &result, false);
+    let answer = plain(&result.blocks);
+    ensure!(
+        matches!(
+            result.reason.as_str(),
+            "end_turn" | "stop_sequence" | "max_tokens"
+        ) && !answer.trim().is_empty()
+            && !result.blocks.iter().any(|b| b["type"] == "tool_use"),
+        "No side answer was returned"
+    );
+    Ok(answer)
 }
 async fn compact(
     app: &App,
@@ -472,16 +759,20 @@ async fn work(
     app: &App,
     s: &Arc<Session>,
     n: i64,
+    turn: &str,
     input: V,
     prompt: &str,
     answer: &mut Vec<V>,
+    streamed: &mut String,
     usage: &mut u64,
     mode: &tokio::sync::watch::Receiver<String>,
+    mut inference: tokio::sync::watch::Receiver<(String, String)>,
+    meter: &mut Meter,
 ) -> Result<&'static str> {
     let turn_started = std::time::Instant::now();
     let one = input["content"].as_array().is_some_and(|a| a.len() == 1);
     if one && let Some(note) = local(&app.store.lock().unwrap(), s, prompt)? {
-        text(&s.id, &note)?;
+        answer_text(&s.id, turn, 0, &note)?;
         answer.push(json!({"role":"assistant","content":[{"type":"text","text":note}]}));
         return Ok("local");
     }
@@ -489,7 +780,7 @@ async fn work(
         .gw
         .client(&s.id, app.cache.clone(), Some(app.store.clone()))?;
     let manual = one && prompt.trim() == "/compact";
-    let window = app
+    let mut window = app
         .models
         .iter()
         .find(|m| m.id == s.model)
@@ -587,7 +878,7 @@ async fn work(
         cut = app.store.lock().unwrap().checkpoint(&s.id)?.0;
         if manual {
             let response = "Checkpoint saved. Full history remains available.";
-            text(&s.id, response)?;
+            answer_text(&s.id, turn, 0, response)?;
             answer.push(json!({"role":"assistant","content":[{"type":"text","text":response}]}));
             return Ok("local");
         }
@@ -615,39 +906,89 @@ async fn work(
     // parsing and rebuilding every historical image on each tool invocation.
     let request_mode = mode.borrow().clone();
     // Keep this header stable through the turn so signed reasoning can accompany tool results.
-    let mut config = request(app, s, &system, vec![], Some((&set, &request_mode)));
-    config.as_object_mut().unwrap().remove("messages");
-    let mut buf = serde_json::to_vec(&config)?;
-    buf.pop();
-    buf.extend_from_slice(b",\"messages\":[");
     let scope = s.id.replace('-', "");
+    let build =
+        |s: &Session, answer: &[V], recover_hint: bool| -> Result<(Vec<u8>, (usize, usize))> {
+            let mut config = request(app, s, &system, vec![], Some((&set, &request_mode)));
+            config.as_object_mut().unwrap().remove("messages");
+            let mut buf = serde_json::to_vec(&config)?;
+            buf.pop();
+            buf.extend_from_slice(b",\"messages\":[");
+            let header = buf.len();
+            let db = app.store.lock().unwrap();
+            db.prepare_prefix(&s.id, cut, &buf, app.gw.path)?;
+            db.append_history(&s.id, cut, &mut buf)?;
+            let prior = buf.len() - header;
+            if recover_hint && let Some(hint) = db.hint(&s.id)? {
+                crate::delta::recover(&app.cache, &scope, &buf, hint);
+            }
+            drop(db);
+            serde_json::to_writer(&mut buf, &input)?;
+            for message in answer {
+                if message["content"].as_array().is_some_and(Vec::is_empty) {
+                    continue;
+                }
+                buf.push(b',');
+                serde_json::to_writer(&mut buf, message)?;
+            }
+            if app.gw.path != "/v1/messages" {
+                buf.extend_from_slice(b"]}");
+                buf = crate::openai::encode(app.gw.path, &buf)?;
+            }
+            Ok((buf, (header, prior)))
+        };
     let cold = app.cache.lock().unwrap().latest(&scope).is_none();
-    let hint = {
-        let db = app.store.lock().unwrap();
-        db.prepare_prefix(&s.id, cut, &buf, app.gw.path)?;
-        db.append_history(&s.id, cut, &mut buf)?;
-        if cold && app.gw.path == "/v1/messages" {
-            db.hint(&s.id)?
-        } else {
-            None
-        }
-    };
-    if let Some(hint) = hint {
-        crate::delta::recover(&app.cache, &scope, &buf, hint);
-    }
-    serde_json::to_writer(&mut buf, &input)?;
-    if app.gw.path != "/v1/messages" {
-        buf.extend_from_slice(b"]}");
-        buf = crate::openai::encode(app.gw.path, &buf)?;
-    }
+    let mut selected = s.clone();
+    let (mut buf, mut context_prefix) =
+        build(&selected, &[], cold && app.gw.path == "/v1/messages")?;
     let started = std::time::Instant::now();
     let mut turn_output = Some(0u64);
-    for step in 0..24 {
+    const MAX_STEPS: usize = 24;
+    for step in 0..MAX_STEPS {
+        if inference.has_changed().unwrap_or(false) {
+            let (model, effort) = inference.borrow_and_update().clone();
+            if selected.model != model || selected.effort != effort {
+                // The current model response and running tools finish under their original settings.
+                // Rebuild only on a change. Signed reasoning cannot cross the new request prefix.
+                let mut next = (**s).clone();
+                next.model = model;
+                next.effort = effort;
+                window = app
+                    .models
+                    .iter()
+                    .find(|m| m.id == next.model)
+                    .and_then(|m| m.window)
+                    .map_or(app.window, |w| app.window.min(w));
+                for message in answer
+                    .iter_mut()
+                    .filter(|message| message["role"] == "assistant")
+                {
+                    message["content"]
+                        .as_array_mut()
+                        .context("Missing assistant content")?
+                        .retain(|block| {
+                            !matches!(
+                                block["type"].as_str(),
+                                Some("thinking" | "redacted_thinking")
+                            )
+                        });
+                }
+                (buf, context_prefix) = build(&next, answer, false)?;
+                selected = Arc::new(next);
+                turn_output = Some(0);
+            }
+        }
         buf.extend_from_slice(b"]}");
         let frozen = bytes::Bytes::from(buf);
-        let reply =
-            wire::stream(&client, app.gw.path, frozen.clone(), |txt| text(&s.id, txt)).await?;
-        record_usage(app, s, &reply, step == 0);
+        let message = format!("{turn}:answer:{}", answer.len());
+        let reply = wire::stream(&client, app.gw.path, frozen.clone(), |txt| {
+            answer_chunk(&s.id, &message, txt)?;
+            streamed.push_str(txt);
+            Ok(())
+        })
+        .await?;
+        record_usage(app, &selected, &reply, step == 0);
+        meter.add(&selected.model, &reply.usage);
         turn_output = turn_output
             .zip(reply.output_tokens)
             .and_then(|(total, n)| total.checked_add(n));
@@ -655,13 +996,59 @@ async fn work(
             if !matches!(reply.reason.as_str(), "end_turn" | "stop_sequence") {
                 return None;
             }
+            (selected.model == s.model).then_some(())?;
             wire::output_speed(turn_output?, turn_started.elapsed(), "turnAverage")
         });
         if reply.tokens > 0 || speed.is_some() {
             if reply.tokens > 0 {
                 *usage = reply.tokens;
+                let _ = save_context(
+                    app,
+                    &selected,
+                    *usage,
+                    window,
+                    context_prefix,
+                    frozen.len().max(context_prefix.0 + context_prefix.1),
+                );
             }
             let mut usage = json!({"sessionUpdate":"usage_update","size":window,"used":*usage});
+            let native = &reply.usage;
+            let count = |key: &str| native[key].as_u64().unwrap_or(0);
+            if native["input_tokens"].is_number() || native["prompt_tokens"].is_number() {
+                let input = count("input_tokens").max(count("prompt_tokens"));
+                let cached = count("cache_read_input_tokens")
+                    .max(
+                        native["prompt_tokens_details"]["cached_tokens"]
+                            .as_u64()
+                            .unwrap_or(0),
+                    )
+                    .max(
+                        native["input_tokens_details"]["cached_tokens"]
+                            .as_u64()
+                            .unwrap_or(0),
+                    );
+                usage["inputTokens"] = json!(if native["cache_read_input_tokens"].is_number() {
+                    input
+                        .saturating_add(cached)
+                        .saturating_add(count("cache_creation_input_tokens"))
+                } else {
+                    input
+                });
+                usage["cachedInputTokens"] = json!(cached);
+            }
+            if native["output_tokens"].is_number() || native["completion_tokens"].is_number() {
+                usage["outputTokens"] =
+                    json!(count("output_tokens").max(count("completion_tokens")));
+            }
+            if let Some(amount) = native["cost"]["amount"]
+                .as_f64()
+                .filter(|amount| amount.is_finite() && *amount >= 0.)
+                && let Some(currency) = native["cost"]["currency"].as_str().filter(|currency| {
+                    currency.len() == 3 && currency.bytes().all(|b| b.is_ascii_uppercase())
+                })
+            {
+                usage["cost"] = json!({"amount":amount,"currency":currency});
+            }
             if let Some(speed) = speed {
                 usage["_meta"] = json!({"arco.dev/outputSpeed":speed});
             }
@@ -681,7 +1068,10 @@ async fn work(
         let mut msg = json!({"role":"assistant"});
         msg["content"] = V::Array(reply.blocks);
         answer.push(msg);
-        if results.is_empty() {
+        streamed.clear();
+        let tools_pending = !results.is_empty();
+        if !tools_pending && (step + 1 == MAX_STEPS || !app.busy.lock().unwrap()[&s.id].steering())
+        {
             let hint = app.cache.lock().unwrap().latest(&scope);
             if let Some((size, sha, at)) = hint
                 && at >= started
@@ -698,7 +1088,9 @@ async fn work(
         let mut result_msg = json!({"role":"user"});
         result_msg["content"] = V::Array(results);
         answer.push(result_msg);
-        app.store.lock().unwrap().stage(n, answer)?;
+        if tools_pending {
+            app.store.lock().unwrap().stage(n, answer)?;
+        }
         let (messages, tail) = answer.split_at_mut(batch + 1);
         let calls = messages[batch]["content"]
             .as_array()
@@ -724,19 +1116,10 @@ async fn work(
             *slot = result;
             persist(slot)?;
         }
-        let pair = &answer[answer.len() - 2..];
-        let tail = if app.gw.path == "/v1/messages" {
-            let mut tail = serde_json::to_vec(pair)?;
-            tail[0] = b',';
-            tail.pop();
-            tail
-        } else {
-            crate::openai::tool_tail(app.gw.path, pair)?
-        };
         // Only bound continuation. Never truncate an individual result or
         // repeat its tool. The complete batch is retained as partial history.
         // Reported usage already includes the assistant's tool arguments.
-        let result_bytes = pair[1]["content"]
+        let result_bytes = answer[batch + 1]["content"]
             .as_array()
             .unwrap()
             .iter()
@@ -748,6 +1131,59 @@ async fn work(
                 "Tool results exceed the estimated context budget. Full results saved. Use /compact before continuing."
             )
         }
+        if step + 1 == MAX_STEPS {
+            break;
+        }
+        // Keep the original request intact. New input follows all tool results, in wire order,
+        // so the model can revise its plan before asking for any more tools.
+        let (steered, boundaries, steering_receipts) = {
+            let mut busy = app.busy.lock().unwrap();
+            let active = busy.get_mut(&s.id).unwrap();
+            if active.cancel.is_none() {
+                return Ok("cancelled");
+            }
+            let steered = active.steering();
+            let mut boundaries = Vec::new();
+            let mut receipts = Vec::new();
+            while active.steering() {
+                let mut next = active.pop().unwrap();
+                let V::Array(blocks) = next.input.message["content"].take() else {
+                    unreachable!()
+                };
+                let user_message = answer[batch + 1]["content"].as_array_mut().unwrap();
+                if let Some((_, user)) = next.input.ids {
+                    boundaries.push((user_message.len(), user));
+                }
+                user_message.extend(blocks);
+                if next.steering_call {
+                    receipts.push(next.id);
+                } else {
+                    active.injected.push(next.id);
+                }
+            }
+            (steered, boundaries, receipts)
+        };
+        if steered {
+            let db = app.store.lock().unwrap();
+            if tools_pending {
+                db.replace_tail(n, &answer[batch..])?;
+            } else {
+                db.stage(n, answer)?;
+            }
+            db.record_steering(n, batch + 1, &boundaries)?;
+        }
+        for id in steering_receipts {
+            crate::reply(id, Ok(json!({"outcome":"injected"})))?;
+        }
+        let pair = &answer[batch..];
+        let tail = if app.gw.path == "/v1/messages" {
+            let mut tail = serde_json::to_vec(pair)?;
+            tail[0] = b',';
+            tail.pop();
+            tail
+        } else {
+            crate::openai::tool_tail(app.gw.path, pair)?
+        };
         let len = frozen.len() - 2;
         if frozen.is_unique() {
             buf = Vec::from(frozen);
@@ -780,11 +1216,17 @@ fn result_cost(content: &V) -> usize {
 pub async fn prompt(
     app: &App,
     s: &Arc<Session>,
-    parts: V,
-    mut cancel: oneshot::Receiver<()>,
+    input: Input,
+    cancel: &mut oneshot::Receiver<()>,
     mode: &tokio::sync::watch::Receiver<String>,
+    inference: tokio::sync::watch::Receiver<(String, String)>,
+    meter: &mut Meter,
 ) -> Result<&'static str> {
-    let (q, txt) = input(&parts)?;
+    let Input {
+        message: q,
+        text: txt,
+        ids,
+    } = input;
     let title = txt
         .lines()
         .next()
@@ -792,17 +1234,26 @@ pub async fn prompt(
         .chars()
         .take(80)
         .collect::<String>();
-    let n = {
+    let (n, turn) = {
         let db = app.store.lock().unwrap();
         db.recover(&s.id)?;
-        db.begin(&s.id, &q, &title)?
+        let n = db.begin(
+            &s.id,
+            &q,
+            &title,
+            ids.as_ref()
+                .map(|(turn, user)| (turn.as_str(), user.as_str())),
+        )?;
+        let turn = db.turn_id(n)?;
+        (n, turn)
     };
     let mut answer = vec![];
+    let mut streamed = String::new();
     let mut usage = 0;
     let result = tokio::select! {
      biased;
-     _=&mut cancel=>Ok("cancelled"),
-     r=work(app,s,n,q,&txt,&mut answer,&mut usage,mode)=>r,
+     _=cancel=>Ok("cancelled"),
+     r=work(app,s,n,&turn,q,&txt,&mut answer,&mut streamed,&mut usage,mode,inference,meter)=>r,
     };
     let status = result.as_ref().copied().unwrap_or("failed");
     let state = if matches!(status, "cancelled" | "failed") && !answer.is_empty() {
@@ -814,7 +1265,7 @@ pub async fn prompt(
     app.store
         .lock()
         .unwrap()
-        .finish(n, state, &answer, &txt, usage)?;
+        .finish(n, state, &answer, &txt, usage, &streamed)?;
     result.map(|v| {
         if v == "cancelled" {
             "cancelled"

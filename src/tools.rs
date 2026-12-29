@@ -53,6 +53,20 @@ pub fn definitions(mode: &str) -> V {
 fn path(s: &Session, mode: &str, rel: &str, allow_missing_parents: bool) -> Result<PathBuf> {
     use std::path::Component;
     let root = Path::new(&s.cwd);
+    let target = Path::new(rel);
+    if mode != "full-access"
+        && target.is_absolute()
+        && !target.starts_with(root)
+        && let Some(granted) = s
+            .directories
+            .iter()
+            .find(|granted| target.starts_with(granted))
+    {
+        let mut scope = s.clone();
+        scope.cwd.clone_from(granted);
+        scope.directories.clear();
+        return path(&scope, mode, rel, allow_missing_parents);
+    }
     let mut absolute;
     let (base, rel) = if mode == "full-access" {
         // Normalize parent steps before applying the same component and privacy checks.
@@ -283,12 +297,11 @@ pub fn count(input: &V, field: &str, fallback: usize, min: usize, max: usize) ->
     })
 }
 
-fn create_file(p: &Path, text: &str) -> Result<String> {
-    let _commit = FILE_COMMITS.lock().unwrap();
+fn create_file(p: &Path, text: &str) -> Result<()> {
     let mut file = File::create_new(p)?;
     file.write_all(text.as_bytes())?;
     file.sync_all()?;
-    Ok("Created new file.".into())
+    Ok(())
 }
 
 fn replace_file(
@@ -311,8 +324,6 @@ fn replace_file(
         file.write_all(replacement.as_bytes())?;
         file.sync_all()?;
         drop(file);
-        // Other sessions can prepare edits concurrently. Validate again while committing.
-        let _commit = FILE_COMMITS.lock().unwrap();
         ensure!(
             path(s, mode, rel, false)? == p && read(p)? == original,
             "File changed during edit"
@@ -326,7 +337,15 @@ fn replace_file(
     result
 }
 
-fn edit(s: &Session, mode: &str, rel: &str, p: &Path, input: &V) -> Result<String> {
+fn edit(
+    db: &crate::Store,
+    n: i64,
+    s: &Session,
+    mode: &str,
+    rel: &str,
+    p: &Path,
+    input: &V,
+) -> Result<String> {
     let edits = if let Some(edits) = input.get("edits") {
         ensure!(
             input.get("old_text").is_none() && input.get("new_text").is_none(),
@@ -350,7 +369,8 @@ fn edit(s: &Session, mode: &str, rel: &str, p: &Path, input: &V) -> Result<Strin
         new_bytes += new.len();
         ensure!(new_bytes <= MAX_FILE_BYTES, "Edit too large");
         if input.get("edits").is_none() && old.is_empty() {
-            return create_file(p, new);
+            commit_edit(db, n, s, mode, rel, p, None, new)?;
+            return Ok("Created new file.".into());
         }
         ensure!(!old.is_empty(), "Batch edits need nonempty old_text");
         replacements.push((old, new));
@@ -386,7 +406,7 @@ fn edit(s: &Session, mode: &str, rel: &str, p: &Path, input: &V) -> Result<Strin
     }
     text.push_str(&original[end..]);
     ensure!(text.len() <= MAX_FILE_BYTES, "Edited file too large");
-    replace_file(s, mode, rel, p, &original, &text)?;
+    commit_edit(db, n, s, mode, rel, p, Some(&original), &text)?;
     Ok(if edits.len() == 1 {
         "Replaced one occurrence.".into()
     } else {
@@ -394,7 +414,7 @@ fn edit(s: &Session, mode: &str, rel: &str, p: &Path, input: &V) -> Result<Strin
     })
 }
 
-async fn perform(s: &Session, mode: &str, name: &str, input: &V) -> Result<V> {
+async fn perform(app: &App, s: &Session, n: i64, mode: &str, name: &str, input: &V) -> Result<V> {
     let rel = match (input.get("path"), name) {
         (None, "grep" | "find" | "list_files") => ".",
         (value, _) => value.and_then(V::as_str).context("Missing path")?,
@@ -450,20 +470,24 @@ async fn perform(s: &Session, mode: &str, name: &str, input: &V) -> Result<V> {
             }
             Ok(buf)
         }
-        "edit_file" => edit(s, mode, rel, &p, input),
+        "edit_file" => edit(&app.store.lock().unwrap(), n, s, mode, rel, &p, input),
         "write_file" => {
             let content = input["content"].as_str().context("Missing content")?;
             ensure!(!content.contains('\0'), "Binary content");
             ensure!(content.len() <= MAX_FILE_BYTES, "Write too large");
             fs::create_dir_all(p.parent().context("Missing parent")?)?;
             let p = path(s, mode, rel, false)?;
+            let db = app.store.lock().unwrap();
             match p.symlink_metadata() {
                 Ok(_) => {
                     let original = read(&p)?;
-                    replace_file(s, mode, rel, &p, &original, content)?;
+                    commit_edit(&db, n, s, mode, rel, &p, Some(&original), content)?;
                     Ok("Replaced file contents.".into())
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => create_file(&p, content),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    commit_edit(&db, n, s, mode, rel, &p, None, content)?;
+                    Ok("Created new file.".into())
+                }
                 Err(e) => Err(e.into()),
             }
         }
@@ -495,7 +519,7 @@ async fn ask(
         // Registration and publication must precede any receipt for this request.
         let mut busy = app.busy.lock().unwrap();
         let active = busy.get_mut(&s.id).context("Turn ended")?;
-        if mode.has_changed()? {
+        if mode.has_changed()? || active.steering() {
             return Ok(None);
         }
         ensure!(active.cancel.is_some(), "Turn stopped before approval");
@@ -556,7 +580,12 @@ pub async fn run(
     let mut event = tool_call.clone();
     event["sessionUpdate"] = json!("tool_call");
     update(&s.id, event)?;
+    let mut skipped = false;
     let admission = loop {
+        if app.busy.lock().unwrap()[&s.id].steering() {
+            skipped = true;
+            break None;
+        }
         let current = mode.borrow_and_update().clone();
         let permission = match (external, current.as_str(), name) {
             (Some(_), "auto" | "accept-edits", _) => {
@@ -624,6 +653,12 @@ pub async fn run(
                 busy.get(&s.id).is_some_and(|turn| turn.cancel.is_some()),
                 "Turn stopped before execution"
             );
+            // A correction can arrive while we wait for a grant. Never admit the old
+            // plan after that point, even if the grant allows all subsequent edits.
+            if busy[&s.id].steering() {
+                skipped = true;
+                break None;
+            }
             // Even a switch away and back invalidates an approval from the older mode.
             if mode.has_changed()? {
                 continue;
@@ -661,7 +696,7 @@ pub async fn run(
             None if name == "computer_use" => crate::computer::run(input)
                 .await
                 .map(|content| (content, false)),
-            None => perform(s, &current, name, input)
+            None => perform(app, s, n, &current, name, input)
                 .await
                 .map(|content| (content, false)),
         };
@@ -678,6 +713,10 @@ pub async fn run(
             ],
         )?;
         res
+    } else if skipped {
+        Err(anyhow::anyhow!(
+            "Skipped before execution because the user sent new input."
+        ))
     } else {
         Err(anyhow::anyhow!(
             "Permission denied. Do not retry this operation."
@@ -689,4 +728,241 @@ pub async fn run(
         json!({"sessionUpdate":"tool_call_update","toolCallId":call,"status":if failed{"failed"}else{"completed"},"content":crate::images::tool_content(&content)}),
     )?;
     Ok(json!({"type":"tool_result","tool_use_id":call,"is_error":failed,"content":content}))
+}
+
+fn existing(p: &Path) -> Result<Option<String>> {
+    match p.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+        Ok(_) => read(p).map(Some),
+    }
+}
+
+fn commit_edit(
+    db: &crate::Store,
+    n: i64,
+    s: &Session,
+    mode: &str,
+    rel: &str,
+    p: &Path,
+    before: Option<&str>,
+    after: &str,
+) -> Result<()> {
+    let _commit = FILE_COMMITS.lock().unwrap();
+    ensure!(
+        path(s, mode, rel, false)? == p && existing(p)?.as_deref() == before,
+        "File changed during edit"
+    );
+    let base = Path::new(&s.cwd).canonicalize()?;
+    let saved = p.strip_prefix(&base).ok().and_then(Path::to_str);
+    let journal = if let Some(saved) = saved {
+        db.db.execute(
+            "INSERT INTO file_edits(sid,n,path,before,after,state) VALUES(?1,?2,?3,?4,?5,'started')",
+            rusqlite::params![s.id,n,saved,before,after],
+        )?;
+        Some(db.db.last_insert_rowid())
+    } else {
+        None
+    };
+    if let Some(original) = before {
+        replace_file(s, mode, rel, p, original, after)?;
+    } else {
+        create_file(p, after)?;
+    }
+    if let Some(id) = journal {
+        db.db
+            .execute("UPDATE file_edits SET state='completed' WHERE id=?1", [id])?;
+    }
+    Ok(())
+}
+
+struct Restore {
+    rel: String,
+    path: PathBuf,
+    expected: String,
+    previous: Option<String>,
+    edits: Vec<i64>,
+}
+
+pub fn rewind(
+    db: &crate::Store,
+    s: &Session,
+    cutoff: i64,
+    after: i64,
+    dry: bool,
+    stage: bool,
+) -> Result<Vec<String>> {
+    use std::collections::BTreeMap;
+    let _commit = FILE_COMMITS.lock().unwrap();
+    let mut restores = BTreeMap::<String, Restore>::new();
+    let mut bytes = 0usize;
+    let mut read = db.db.prepare("SELECT id,path,before,after,state FROM file_edits WHERE sid=?1 AND n>=?2 AND (n>?2 OR id>?3) AND state!='rewound' ORDER BY id DESC")?;
+    let mut rows = read.query(rusqlite::params![s.id, cutoff, after])?;
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        let rel: String = row.get(1)?;
+        let before: Option<String> = row.get(2)?;
+        let after: String = row.get(3)?;
+        let state: String = row.get(4)?;
+        ensure!(
+            state == "completed",
+            "Unconfirmed file write or rewind: {rel}"
+        );
+        bytes += after.len() + before.as_ref().map_or(0, String::len);
+        ensure!(
+            bytes <= 64 * 1024 * 1024,
+            "Too many file changes. Select a newer checkpoint."
+        );
+        let file = path(s, "accept-edits", &rel, false)?;
+        let key = if cfg!(windows) {
+            rel.to_lowercase()
+        } else {
+            rel.clone()
+        };
+        match restores.entry(key) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                ensure!(
+                    existing(&file)?.as_deref() == Some(&after),
+                    "File has changed since the tool wrote it: {rel}"
+                );
+                ensure!(
+                    !file.metadata()?.permissions().readonly(),
+                    "File is read-only: {rel}"
+                );
+                entry.insert(Restore {
+                    rel,
+                    path: file,
+                    expected: after,
+                    previous: before,
+                    edits: vec![id],
+                });
+            }
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                let restore = entry.get_mut();
+                ensure!(
+                    restore.previous.as_deref() == Some(&after),
+                    "Other changes occurred between tool writes: {rel}"
+                );
+                restore.previous = before;
+                restore.edits.push(id);
+            }
+        }
+    }
+    drop(rows);
+    drop(read);
+    let mut changed = Vec::new();
+    for restore in restores.into_values() {
+        if !dry {
+            ensure!(
+                path(s, "accept-edits", &restore.rel, false)? == restore.path
+                    && existing(&restore.path)?.as_deref() == Some(&restore.expected),
+                "File changed during rewind: {}",
+                restore.rel
+            );
+            let mark = |state: &str| -> Result<()> {
+                let tx = db.db.unchecked_transaction()?;
+                for id in &restore.edits {
+                    tx.execute(
+                        "UPDATE file_edits SET state=?2 WHERE id=?1",
+                        rusqlite::params![id, state],
+                    )?;
+                }
+                tx.commit()?;
+                Ok(())
+            };
+            mark("rewinding")?;
+            if stage {
+                db.db.execute(
+                    "INSERT INTO rewind_stage VALUES(?1,?2,?3,?4,?5)",
+                    rusqlite::params![
+                        s.id,
+                        restore.rel,
+                        restore.previous,
+                        restore.expected,
+                        serde_json::to_string(&restore.edits)?
+                    ],
+                )?;
+            }
+            let result = match restore.previous {
+                Some(previous) => replace_file(
+                    s,
+                    "accept-edits",
+                    &restore.rel,
+                    &restore.path,
+                    &restore.expected,
+                    &previous,
+                ),
+                None => fs::remove_file(&restore.path).map_err(Into::into),
+            };
+            result.with_context(|| {
+                format!(
+                    "Could not restore {}. Already restored: {}",
+                    restore.rel,
+                    changed.join(", ")
+                )
+            })?;
+            mark("rewound")?;
+        }
+        changed.push(restore.rel);
+    }
+    ensure!(
+        stage || !changed.is_empty(),
+        "No tracked workspace file changes at this checkpoint"
+    );
+    Ok(changed)
+}
+
+pub fn unstage(db: &crate::Store, s: &Session) -> Result<()> {
+    let _commit = FILE_COMMITS.lock().unwrap();
+    let mut query = db
+        .db
+        .prepare("SELECT path,before,after,edits FROM rewind_stage WHERE sid=?1 ORDER BY path")?;
+    let changes = query
+        .query_map([&s.id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(query);
+    let mut validated = Vec::with_capacity(changes.len());
+    for (rel, before, after, edits) in changes {
+        let file = path(s, "accept-edits", &rel, false)?;
+        let actual = existing(&file)?;
+        ensure!(
+            actual == before || actual.as_deref() == Some(&after),
+            "File changed since rewind: {rel}"
+        );
+        let ids: Vec<i64> = serde_json::from_str(&edits)?;
+        validated.push((rel, file, before, after, ids, actual));
+    }
+    for (rel, file, before, after, ids, actual) in validated {
+        ensure!(
+            path(s, "accept-edits", &rel, false)? == file && existing(&file)? == actual,
+            "File changed while putting back: {rel}"
+        );
+        if actual.as_deref() != Some(&after) {
+            if let Some(before) = before {
+                replace_file(s, "accept-edits", &rel, &file, &before, &after)?;
+            } else {
+                create_file(&file, &after)?;
+            }
+        }
+        let tx = db.db.unchecked_transaction()?;
+        for edit in ids {
+            tx.execute(
+                "UPDATE file_edits SET state='completed' WHERE id=?1",
+                [edit],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM rewind_stage WHERE sid=?1 AND path=?2",
+            rusqlite::params![s.id, rel],
+        )?;
+        tx.commit()?;
+    }
+    Ok(())
 }

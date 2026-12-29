@@ -61,6 +61,16 @@ class Mock(BaseHTTPRequestHandler):
         usage={"input_tokens":600}
         if q=="project one": usage["output_tokens"]=1
         e("message_start",message={"usage":usage})
+        if getattr(self.server,'fragment_at',None)==len(requests):
+            e("content_block_start",index=0,content_block={"type":"text","text":"visible "})
+            e("content_block_delta",index=0,delta={"type":"text_delta","text":"fragment"})
+            self.server.end_fragment.wait(10)
+            return
+        if q == getattr(self.server, 'pause_prompt', None):
+            self.server.started.set()
+            assert self.server.release.wait(10)
+            if getattr(self.server, 'cancel_held_prompt', False):
+                return
         if q=="crash":
             time.sleep(4)
             return
@@ -163,6 +173,275 @@ class Harness:
     def close(self):
         self.p.stdin.close();self.p.wait(timeout=6)
         assert self.p.returncode==0
+
+def steering(root,env,server):
+    c=Harness(root,env)
+    try:
+        caps=c.call('initialize',dict(protocolVersion=1,clientCapabilities={}))['agentCapabilities']
+        assert caps['promptCapabilities']['midTurnInput'] is True
+        sid=c.call('session/new',dict(cwd=str(root)))['sessionId']
+        def send(i,txt,picture=False):
+            blocks=[dict(type='text',text=txt)]
+            if picture:
+                blocks.append(dict(type='image',mimeType='image/png',data=PNG))
+            c.send(dict(id=i,method='session/prompt',params=dict(sessionId=sid,prompt=blocks)))
+        def replies(*ids):
+            seen={}
+            while len(seen)<len(ids):
+                r=c.out.get(timeout=10)
+                if r.get('method')=='session/update':
+                    continue
+                assert r['id'] in ids and r['id'] not in seen and 'result' in r, r
+                seen[r['id']]=r['result']
+            return seen
+        def pause(q):
+            server.started=threading.Event()
+            server.release=threading.Event()
+            server.pause_prompt=q
+            send(900,q)
+            assert server.started.wait(8)
+        for q in ('ordinary text','create'):
+            before=len(requests)
+            pause(q)
+            send(901,'first correction',True)
+            send(902,'second correction')
+            # A barrier on the same ACP input stream, not a timing assumption.
+            c.call('session/options',{})
+            server.release.set()
+            assert all(r['stopReason']=='end_turn' for r in replies(900,901,902).values())
+            assert len(requests)==before+2
+            original,continued=requests[-2:]
+            assert continued['messages'][:-2]==original['messages']
+            last=continued['messages'][-1]
+            assert last['role']=='user'
+            blocks=last['content']
+            assert [b.get('text') for b in blocks[-3:]]==['first correction',None,'second correction']
+            assert blocks[-2]['source']['data']==PNG
+            if q=='create':
+                assert blocks[0]['type']=='tool_result' and blocks[0]['is_error']
+                assert 'Skipped' in blocks[0]['content'] and not (root/'create.txt').exists()
+        c.call('session/load',dict(sessionId=sid,cwd=str(root)))
+        assert 'correction' not in c.text()
+        replay=[e['content'] for e in c.events if e['sessionUpdate']=='user_message_chunk']
+        assert [b.get('text') for b in replay]==['ordinary text','first correction',None,'second correction',
+                                                 'create','first correction',None,'second correction']
+        assert all(b['data']==PNG for b in replay if b['type']=='image')
+        pause('delay')
+        send(901,'never submitted')
+        c.send(dict(method='session/cancel',params=dict(sessionId=sid)))
+        stopped=replies(900,901)
+        assert stopped[900]['stopReason']=='cancelled'
+        assert stopped[901]['_meta']['arco.dev/unread'] is True
+        server.release.set()
+        assert c.prompt(sid,'continue')['stopReason']=='end_turn'
+        assert 'never submitted' not in str(requests[-1])
+        # Interrupt both the initial stream and a continuation after a tool batch.
+        for step,initial in enumerate(('cancel before tools','tool:read_file:missing.txt'),1):
+            server.fragment_at=len(requests)+step
+            server.end_fragment=threading.Event()
+            send(900,initial)
+            visible=''
+            while visible!='visible fragment':
+                event=c.out.get(timeout=10)
+                event=event['params']['update']
+                if event['sessionUpdate']=='agent_message_chunk':
+                    visible+=event['content']['text']
+            c.send(dict(method='session/cancel',params=dict(sessionId=sid)))
+            assert replies(900)[900]['stopReason']=='cancelled'
+            server.end_fragment.set()
+            # No in-memory timeline can supply the fragment after a process restart.
+            c.close()
+            c=Harness(root,env)
+            for _ in range(2):
+                c.call('session/load',dict(sessionId=sid,cwd=str(root)))
+                assert c.text().count(visible)==step
+                chunks=[e for e in c.events if e['sessionUpdate']=='agent_message_chunk']
+                assert chunks[-2]['content']['text']==visible
+                assert chunks[-1]['_meta']['arco.dev/stopReason']=='cancelled'
+                assert '[cancelled]' in chunks[-1]['content']['text']
+            assert len(requests)==server.fragment_at
+            c.prompt(sid,'after interrupt')
+            assert 'visible fragment' not in str(requests[-1]) and 'ordinary text' in str(requests[-1])
+            if step==2:
+                assert any(b['type']=='tool_result' for msg in requests[-1]['messages']
+                           for b in msg['content'])
+        before=len(requests)
+        c.prompt(sid,'/compact')
+        assert len(requests)>before and 'visible fragment' not in str(requests[before:])
+        c.call('session/load',dict(sessionId=sid,cwd=str(root)))
+        assert c.text().count('visible fragment')==2
+        pause('local command barrier')
+        send(901,'/remember only-local')
+        c.call('session/options',{})
+        server.release.set()
+        assert all(r['stopReason']=='end_turn' for r in replies(900,901).values())
+        assert '/remember' not in str(requests[-1])
+        c.prompt(sid,'/memory')
+        assert 'only-local' in c.text()
+        print('PASS same-turn text, image, tool admission, replay, Stop, unread input and local commands')
+    finally:
+        if hasattr(server,'release'): server.release.set()
+        c.close()
+
+def editing_and_side_questions(root,env,server):
+    opus='claude/claude-opus-5-6'
+    other='claude/claude-sonnet-5-6'
+    server.models=[dict(id=m, reasoning_levels=['low','high']) for m in [opus,other]]
+    c=Harness(root,env)
+    try:
+        caps=c.call('initialize',dict(protocolVersion=1,clientCapabilities={}))['agentCapabilities']
+        assert 'fork' in caps['sessionCapabilities']
+        sid=c.call('session/new',dict(cwd=str(root)))['sessionId']
+        project=dict(sessionId=sid,cwd=str(root))
+        available=c.call('session/options',{})['_meta']['arco.dev/modelEfforts']
+        assert [c['value'] for c in available[other]['options']]==['low','high']
+        def send(i,text,turn,user):
+            p=dict(sessionId=sid,prompt=[dict(type='text',text=text)])
+            p['_meta']={'arco.dev/history':dict(turnId=turn,userId=user)}
+            c.send(dict(id=i,method='session/prompt',params=p))
+        def received(i):
+            while True:
+                r=c.out.get(timeout=12)
+                if r.get('method')=='session/update': continue
+                assert r['id']==i and 'result' in r,r
+                return r['result']
+        def prompt(i,text):
+            send(i,text,f'turn-{i}',f'message-{i}')
+            assert received(i)['stopReason']=='end_turn'
+        def write(i,name,body):
+            prompt(i,'builtin:'+json.dumps(dict(name='write_file',input=dict(path=name,content=body))))
+        def setting(option,value):
+            return c.call('session/set_config_option',dict(sessionId=sid,configId=option,value=value))
+        setting('mode','accept-edits')
+        original=root/'previous.txt'
+        original.write_bytes(b'original\r\n')
+        prompt(910,'base history')
+        write(911,'previous.txt','first\r\n')
+        write(912,'previous.txt','second\r\n')
+        write(913,'created.txt','created')
+        c.call('session/load',project)
+        assert 'created' in str(c.events)
+        turns=[e.get('_meta',{}).get('arco.dev/history',{}).get('turnId') for e in c.events]
+        assert [x for x in turns if x]==['turn-910','turn-911','turn-912','turn-913']
+        preview=lambda dry: c.call('_magpie/session/rewindFiles',dict(sessionId=sid,userMessageId='message-911',dryRun=dry))
+        r=preview(True)
+        assert r['canRewind'] and set(r['filesChanged'])=={'previous.txt','created.txt'},r
+        assert (root/'created.txt').is_file() and original.read_bytes()==b'second\r\n'
+        original.write_bytes(b'user made a new edit')
+        assert not preview(False)['canRewind'] and (root/'created.txt').is_file()
+        original.write_bytes(b'second\r\n')
+        hardlink=root/'second-name.txt'
+        os.link(original,hardlink)
+        assert not preview(True)['canRewind']
+        assert (root/'created.txt').is_file()
+        hardlink.unlink()
+        stage=c.call('_magpie/session/rewindFiles',dict(**project,userMessageId='message-911',stage=True))
+        assert stage['canRewind'] and original.read_bytes()==b'original\r\n'
+        assert not (root/'created.txt').exists()
+        c.call('_magpie/session/unstage',project)
+        assert original.read_bytes()==b'second\r\n' and (root/'created.txt').is_file()
+        assert preview(False)['canRewind']
+        assert original.read_bytes()==b'original\r\n' and not (root/'created.txt').exists()
+        assert not preview(False)['canRewind']
+        new=c.call('session/fork',dict(**project,turnId='turn-911',mcpServers=[]))['sessionId']
+        latest=c.call('session/fork',dict(**project,mcpServers=[]))['sessionId']
+        for child,last in [(new,'turn-911'),(latest,'turn-913')]:
+            c.call('session/load',dict(sessionId=child,cwd=str(root)))
+            replayed=[e['_meta']['arco.dev/history']['turnId'] for e in c.events
+                      if 'turnId' in e.get('_meta',{}).get('arco.dev/history',{})]
+            assert replayed[-1]==last and child!=sid
+        rollback=lambda last,fail: c.call('_magpie/session/rollback',dict(**project,
+            beforeTurnId='turn-912',lastSeenUserMessageId=last),fail=fail)
+        rollback('message-912',True)
+        rollback('message-913',False)
+        c.call('session/load',project)
+        assert 'turn-911' in str(c.events) and 'turn-912' not in str(c.events)
+        assert original.read_bytes()==b'original\r\n'
+        assert c.prompt(latest,'the copy still has later history')['stopReason']=='end_turn'
+        assert 'created.txt' in str(requests[-1])
+        assert c.prompt(sid,'the source has earlier history')['stopReason']=='end_turn'
+        assert 'created.txt' not in str(requests[-1])
+        limits=c.call('_magpie/account/limits',{})
+        assert len(limits)==2 and 'private-account' not in str(limits)
+        report=c.call('_magpie/session/context',project)
+        assert report['used']>0 and sum(c['tokens'] for c in report['categories'])==report['size']
+        assert any('estimated' in c['name'] for c in report['categories'])
+
+        # The main turn stays in flight while an independent side request runs.
+        server.pause_prompt='change model'
+        server.started=threading.Event()
+        server.release=threading.Event()
+        send(920,'change model','turn-920','message-920')
+        assert server.started.wait(8)
+        first=requests[-1]
+        changed=setting('model',other)
+        assert any(o['id']=='model' and o['currentValue']==other for o in changed['configOptions'])
+        setting('effort','high')
+        side=c.call('_magpie/session/sideQuestion',dict(sessionId=sid,requestId='side',question='What did we already do?'))
+        assert side['answer']=='checkpoint'
+        side_request=requests[-1]
+        assert side_request['model']==other and 'tools' not in side_request
+        assert 'base history' in str(side_request) and 'What did we already do?' in str(side_request)
+        assert first['model']==opus
+        send(921,'correction without stopping','turn-920','message-921')
+        c.call('session/options',{})
+        server.release.set()
+        replied=set()
+        while len(replied)<2:
+            r=c.out.get(timeout=10)
+            if r.get('method')=='session/update':continue
+            assert r['result']['stopReason']=='end_turn'
+            replied.add(r['id'])
+        assert replied=={920,921}
+        assert requests[-1]['model']==other and requests[-1]['output_config']['effort']=='high'
+        assert 'correction without stopping' in str(requests[-1])
+        assert 'What did we already do?' not in str(requests[-1])
+        result=c.call('session/load',project)
+        assert any(o['id']=='effort' and o['currentValue']=='high' for o in result['configOptions'])
+        assert 'What did we already do?' not in str(c.events) and 'message-921' in str(c.events)
+        c.call('_magpie/session/rollback',dict(**project,beforeTurnId='turn-910',lastSeenUserMessageId='message-921'))
+        c.call('session/load',project)
+        assert not any(e['sessionUpdate'] in ('user_message_chunk','agent_message_chunk') for e in c.events)
+        c.call('session/close',dict(sessionId=sid))
+        c.call('session/resume',project)
+        assert c.prompt(sid,'resume the empty conversation')['stopReason']=='end_turn'
+        guide=dict(sessionId=sid,prompt=[dict(type='text',text='explicit control guidance')])
+        assert c.call('_session/steering',guide)['outcome']=='promptRequired'
+        for cancelled in [False,True]:
+            server.pause_prompt='control steering'
+            server.cancel_held_prompt=cancelled
+            server.started=threading.Event()
+            server.release=threading.Event()
+            send(930,'control steering',f'control-{cancelled}',f'control-user-{cancelled}')
+            assert server.started.wait(8)
+            c.send(dict(id=931,method='_session/steering',params=guide))
+            c.call('session/options',{})
+            if cancelled:
+                c.send(dict(method='session/cancel',params=dict(sessionId=sid)))
+            else:
+                server.release.set()
+            replies={}
+            while len(replies)<2:
+                r=c.out.get(timeout=10)
+                if r.get('method')=='session/update':continue
+                replies[r['id']]=r['result']
+            assert replies[931]['outcome']==('promptRequired' if cancelled else 'injected')
+            assert replies[930]['stopReason']==('cancelled' if cancelled else 'end_turn')
+            server.release.set()
+        work=root/'primary';work.mkdir()
+        extra=root/'additional';extra.mkdir()
+        (extra/'proof.txt').write_text('granted content')
+        opt=dict(cwd=str(work),additionalDirectories=[str(extra)])
+        scope=c.call('session/new',opt)['sessionId']
+        c.prompt(scope,'builtin:'+json.dumps(dict(name='read_file',input=dict(path=str(extra/'proof.txt')))))
+        assert 'granted content' in str(requests[-1])
+        c.call('session/resume',dict(sessionId=scope,cwd=str(work)))
+        c.prompt(scope,'builtin:'+json.dumps(dict(name='read_file',input=dict(path=str(extra/'proof.txt')))))
+        assert requests[-1]['messages'][-1]['content'][0]['is_error']
+        print('PASS whole and checkpoint fork, guarded rollback, staged file restore, live inference, isolated side question, scoped directories, context and quotas')
+    finally:
+        if hasattr(server,'release'):server.release.set()
+        c.close()
 
 def cache_prefix(root,env,server):
     server.capture=True
@@ -766,7 +1045,11 @@ if __name__=="__main__":
             server=ThreadingHTTPServer(('127.0.0.1',0),Mock)
             threading.Thread(target=server.serve_forever,daemon=True).start()
             env.update(MAGPIE_BASE_URL='http://127.0.0.1:'+str(server.server_port),MAGPIE_API_KEY='fake-key')
-            if '--cache-prefix' in sys.argv:
+            if '--history-edit' in sys.argv:
+                editing_and_side_questions(root,env,server)
+            elif '--steering' in sys.argv:
+                steering(root,env,server)
+            elif '--cache-prefix' in sys.argv:
                 cache_prefix(root,env,server)
             elif '--continuity' in sys.argv:
                 continuity(root,env,server)

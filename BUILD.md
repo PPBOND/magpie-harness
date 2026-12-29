@@ -6,6 +6,26 @@ Use Python 3.12 for the optional integration test. `python check.py` starts an i
 
 ## Why these choices
 
+Run `python check.py --steering` with the same isolated harness to test follow-ups during
+streaming, tool admission, images, local commands, cancellation and history replay.
+Arco holds queued messages. A second ACP prompt on the active session joins the turn
+before the next model call. The original prompt stays open throughout. If the turn ends
+before a follow-up is consumed, only that prompt's response carries the
+`arco.dev/unread` flag. The ACP client can then identify the corresponding local echo.
+An interrupted text fragment is saved in a separate replay-only table. The test
+restarts the process after cancellation both before and after a tool batch. It
+checks that the fragment appears exactly once on repeated loads and stays out
+of follow-up and checkpoint requests. A separate warning carries
+`arco.dev/stopReason` so clients can preserve the interruption on replay.
+
+Run `python check.py --history-edit` to exercise checkpoint and whole-session
+forks, stale rollback, file preview and restore, isolated side questions and
+switching inference while a request is in flight. It also verifies the
+sessionless model-effort catalogue, directory grants, context estimates and
+quota reports. File snapshots cover the primary workspace's native edit tools.
+A rewind revalidates the files at apply time. Kettu can put back a staged rewind
+before the corresponding conversation rollback commits.
+
 Run `python check.py --cache-prefix` to check the model-visible prefix across a tool follow-up, the compression threshold, dictionary miss and restart. A transport dictionary reduces bytes sent. The separate prompt cache is measured from gateway input usage as total cache reads divided by total reads, writes and uncached input. Compare cold starts separately with matched workloads.
 
 Run `python check.py --discovery` for an isolated catalogue, quota and cache check. Only an explicit MAGPIE_MODELS override suppresses discovery on a cold start with a configured key.
