@@ -100,6 +100,7 @@ async fn get(gw: &Gateway, path: &str) -> Result<Value> {
         .send()
         .await?
         .error_for_status()?;
+    crate::wire::observe_upload(&gw.zstd, res.status(), res.headers());
     let mut bytes = Vec::new();
     while let Some(chunk) = res.chunk().await? {
         ensure!(

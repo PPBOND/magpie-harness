@@ -82,10 +82,10 @@ fn png_resume_cost() {
             TOTAL.store(0, Relaxed);
             let start = Instant::now();
             let p = if resume {
-                Packed::resume(raw.clone(), "s".into(), old.len(), sum).unwrap()
+                Packed::resume(raw.clone(), "s".into(), old.len(), sum, false).unwrap()
             } else {
                 // At 3h the old client indexed the entire request and sent gzip.
-                let p = Packed::pack(raw.clone(), "s".into(), cache.clone(), true).unwrap();
+                let p = Packed::pack(raw.clone(), "s".into(), cache.clone(), false).unwrap();
                 p.next.as_ref().unwrap().anchors();
                 p
             };

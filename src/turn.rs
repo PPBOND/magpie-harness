@@ -1240,6 +1240,8 @@ pub async fn prompt(
         text: txt,
         ids,
     } = input;
+    // Process new attachments once, outside both the ACP loop and the history lock.
+    let q = crate::images::optimize_attachments(q).await?;
     let title = txt
         .lines()
         .next()

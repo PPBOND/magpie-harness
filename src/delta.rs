@@ -16,9 +16,9 @@ use std::{
 const SPAN: usize = 48;
 const MIB: usize = 1 << 20;
 const MIN: usize = 16 << 10;
-const MAX: usize = 48 * MIB;
-const BUDGET: usize = 128 * MIB;
-const MEMORY_TTL: Duration = Duration::from_secs(3600);
+pub(crate) const MAX: usize = 96 * MIB;
+const BUDGET: usize = 512 * MIB;
+pub(crate) const DICT_TTL: Duration = Duration::from_secs(24 * 3600);
 const MAGIC: [u8; 8] = [0x5e, 0x2a, 0x4d, 0x18, 0x20, 0, 0, 0];
 type Anchors = HashMap<u64, u32>;
 pub struct Dict {
@@ -35,14 +35,14 @@ impl Pool {
     pub fn latest(&self, scope: &str) -> Option<(usize, [u8; 32], Instant)> {
         self.0
             .iter()
-            .find(|d| d.scope == scope && d.at.elapsed() < MEMORY_TTL)
+            .find(|d| d.scope == scope && d.at.elapsed() < DICT_TTL)
             .map(|d| (d.body.len(), d.sum, d.at))
     }
     pub fn forget(&mut self, key: &str) {
         self.0.retain(|d| d.scope != key)
     }
     pub fn expire(&mut self) {
-        self.0.retain(|d| d.at.elapsed() < MEMORY_TTL)
+        self.0.retain(|d| d.at.elapsed() < DICT_TTL)
     }
     fn keep(&mut self, d: Dict, superseded: Option<[u8; 32]>) {
         self.expire();
@@ -278,6 +278,7 @@ fn delta(next: &Dict, base: Option<&Dict>, shared: usize, sum: &[u8; 32]) -> io:
 
 pub struct Packed {
     pub bytes: Vec<u8>,
+    zstd: bool,
     pub previous: Option<HeaderValue>,
     next: Option<Dict>,
     replaced: Option<[u8; 32]>,
@@ -289,9 +290,15 @@ impl Packed {
     }
     // The old Messages request is exactly raw[..n-2] plus "]}". Fork the hash
     // state so verification and the new digest share one pass over the images.
-    pub fn resume(raw: Bytes, scope: String, n: usize, sum: [u8; 32]) -> io::Result<Self> {
+    pub fn resume(
+        raw: Bytes,
+        scope: String,
+        n: usize,
+        sum: [u8; 32],
+        zstd: bool,
+    ) -> io::Result<Self> {
         if !Self::eligible(raw.len()) {
-            return Self::plain_gzip(&raw);
+            return Self::full(&raw, None, zstd);
         }
         let mut prefix = Sha256::new();
         let mut start = 0;
@@ -307,23 +314,22 @@ impl Packed {
         };
         let cur = Dict::build(scope, raw.clone(), start, prefix);
         if !valid {
-            return Self::gzip(&raw, Some(cur));
+            return Self::full(&raw, Some(cur), zstd);
         }
         let bytes = delta(&cur, None, n - 2, &sum)?;
         Ok(Self {
             bytes,
+            zstd: false,
             previous: Some(field(&sum)),
             base: Some(sum),
             replaced: Some(sum),
             next: Some(cur),
         })
     }
-    pub fn pack(raw: Bytes, scope: String, cache: Cache, full: bool) -> io::Result<Self> {
+    pub fn pack(raw: Bytes, scope: String, cache: Cache, zstd: bool) -> io::Result<Self> {
         let mut next = None;
         if Self::eligible(raw.len()) {
-            let candidates: Vec<_> = if full {
-                Vec::new()
-            } else {
+            let candidates: Vec<_> = {
                 let mut pool = cache.lock().unwrap();
                 pool.expire();
                 pool.0
@@ -341,7 +347,7 @@ impl Packed {
                 |d| (split(d.body.len()), d.prefix.clone()),
             );
             let cur = Dict::build(scope, raw.clone(), start, prefix);
-            if !full {
+            if !candidates.is_empty() {
                 // A restored branch can exactly match a non-head entry even
                 // when the head is a short prefix. Reuse the computed digest.
                 let best = candidates
@@ -375,6 +381,7 @@ impl Packed {
                     if bytes.len() < raw.len() {
                         return Ok(Self {
                             bytes,
+                            zstd: false,
                             previous: Some(field(&base.sum)),
                             base: Some(base.sum),
                             replaced: (raw.len() > base.body.len()
@@ -389,13 +396,19 @@ impl Packed {
             }
             next = Some(cur)
         }
-        Self::gzip(&raw, next)
+        Self::full(&raw, next, zstd)
     }
-    fn gzip(raw: &[u8], next: Option<Dict>) -> io::Result<Self> {
-        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        gz.write_all(raw)?;
+    fn full(raw: &[u8], next: Option<Dict>, zstd: bool) -> io::Result<Self> {
+        let bytes = if zstd {
+            zstd::bulk::compress(raw, 3)?
+        } else {
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            gz.write_all(raw)?;
+            gz.finish()?
+        };
         Ok(Self {
-            bytes: gz.finish()?,
+            bytes,
+            zstd,
             previous: None,
             base: None,
             replaced: None,
@@ -403,20 +416,25 @@ impl Packed {
         })
     }
     pub fn fallback(self, raw: &[u8]) -> io::Result<Self> {
-        Self::gzip(raw, self.next)
+        Self::full(raw, self.next, false)
     }
     pub fn plain_gzip(raw: &[u8]) -> io::Result<Self> {
-        Self::gzip(raw, None)
+        Self::full(raw, None, false)
+    }
+    pub fn encoding(&self) -> &'static str {
+        if self.previous.is_some() {
+            "dcz"
+        } else if self.zstd {
+            "zstd"
+        } else {
+            "gzip"
+        }
     }
     pub fn headers(&self, h: &mut http::HeaderMap) {
         h.remove("content-length");
         h.insert(
             "content-encoding",
-            HeaderValue::from_static(if self.previous.is_some() {
-                "dcz"
-            } else {
-                "gzip"
-            }),
+            HeaderValue::from_static(self.encoding()),
         );
         if let Some(d) = &self.next {
             h.insert("x-magpie-keep-body", HeaderValue::from_static("dcz"));

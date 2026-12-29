@@ -8,6 +8,7 @@ use anthropic::{
 use anyhow::{Context, Result, ensure};
 use http::Request;
 use serde_json::{Value as V, json};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -16,6 +17,7 @@ pub struct Gateway {
     pub path: &'static str,
     pub key: String,
     pub(crate) http: reqwest::Client,
+    pub(crate) zstd: std::sync::Arc<AtomicBool>,
     unsupported: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
 }
 impl Gateway {
@@ -63,6 +65,7 @@ impl Gateway {
             path,
             key,
             http,
+            zstd: Default::default(),
             unsupported: Default::default(),
         })
     }
@@ -80,6 +83,7 @@ impl Gateway {
         let sid = id.to_owned();
         let messages = self.path == "/v1/messages";
         let unsupported = self.unsupported.clone();
+        let zstd = self.zstd.clone();
         let http = self.http.clone();
         let transport = client_fn(move |mut req, options| async move {
             // The gateway attributes usage before decoding the body. The client's
@@ -94,22 +98,25 @@ impl Gateway {
                 http::HeaderValue::from_static("arco-magpie"),
             );
             let Some(raw) = req.body().as_bytes().filter(|b| b.len() >= 16384).cloned() else {
-                return HttpClient::send(&http, req, options).await;
+                let res = HttpClient::send(&http, req, options).await?;
+                observe_upload(&zstd, res.status(), res.headers());
+                return Ok(res);
             };
             let (parts, _) = req.into_parts();
             let mut retry: Option<Packed> = None;
-            let mut prepared = false;
             loop {
                 let started = std::time::Instant::now();
                 let (data, dict, id) = (raw.clone(), cache.clone(), scope.clone());
                 let fallback = retry.take();
+                let first = fallback.is_none();
+                let use_zstd = zstd.load(Ordering::Relaxed);
                 let disabled = unsupported
                     .lock()
                     .unwrap()
                     .is_some_and(|t| t.elapsed() < Duration::from_secs(60));
                 let hint = if messages
                     && !disabled
-                    && fallback.is_none()
+                    && first
                     && Packed::eligible(data.len())
                     && let Some(db) = &store
                     && { dict.lock().unwrap().latest(&id).is_none() }
@@ -127,9 +134,9 @@ impl Gateway {
                     } else if let Some(packet) = fallback {
                         packet.fallback(&data)
                     } else if let Some((n, sum)) = hint {
-                        Packed::resume(data, id, n, sum)
+                        Packed::resume(data, id, n, sum, use_zstd)
                     } else {
-                        Packed::pack(data, id, dict, false)
+                        Packed::pack(data, id, dict, use_zstd)
                     }
                 })
                 .await
@@ -143,7 +150,7 @@ impl Gateway {
                 let encode_us = started.elapsed().as_micros();
                 if messages
                     && !disabled
-                    && !prepared
+                    && first
                     && packet.bytes.len() >= 256 << 10
                     && Packed::eligible(raw.len())
                     && let Some(key) = ["authorization", "x-api-key"]
@@ -152,7 +159,7 @@ impl Gateway {
                     && let (Some(scheme), Some(host)) =
                         (parts.uri.scheme_str(), parts.uri.authority())
                 {
-                    prepared = crate::delta::image_upload::prepare(
+                    crate::delta::image_upload::prepare(
                         &mut packet,
                         raw.clone(),
                         &http,
@@ -160,8 +167,7 @@ impl Gateway {
                         key,
                         &scope,
                     )
-                    .await
-                    .is_some();
+                    .await;
                 }
                 let sent = packet.bytes.len();
                 let mut upload = Request::from_parts(
@@ -170,20 +176,28 @@ impl Gateway {
                 );
                 packet.headers(upload.headers_mut());
                 let res = HttpClient::send(&http, upload, options.clone()).await?;
+                observe_upload(&zstd, res.status(), res.headers());
                 if std::env::var_os("MAGPIE_TIMINGS").is_some() {
                     eprintln!(
                         "magpie upload={} raw={} sent={} encode_us={} status={} dictionary_ack={}",
-                        if packet.previous.is_some() {
-                            "dcz"
-                        } else {
-                            "gzip"
-                        },
+                        packet.encoding(),
                         raw.len(),
                         sent,
                         encode_us,
                         res.status().as_u16(),
                         res.headers().contains_key("x-magpie-kept-body")
                     );
+                }
+                // A proxy can also return 415 after routing. Only replay a proven decode rejection.
+                if packet.encoding() == "zstd"
+                    && res.status() == 415
+                    && res
+                        .headers()
+                        .get("x-magpie-encoding-miss")
+                        .is_some_and(|v| v == "1")
+                {
+                    retry = Some(packet);
+                    continue;
                 }
                 if packet.previous.is_some()
                     && ((res.status() == 400
@@ -203,7 +217,7 @@ impl Gateway {
                     retry = Some(packet);
                     continue;
                 }
-                if res.status().is_success() {
+                if res.status().is_success() || res.status() == 529 {
                     packet.confirm(res.headers(), &cache)
                 }
                 return Ok(res);
@@ -217,6 +231,18 @@ impl Gateway {
             .read_timeout(Duration::from_secs(600))
             .build()
             .map_err(|_| anyhow::anyhow!("Invalid gateway client configuration"))
+    }
+}
+
+pub(crate) fn observe_upload(
+    enabled: &AtomicBool,
+    status: http::StatusCode,
+    headers: &http::HeaderMap,
+) {
+    if status == 415 {
+        enabled.store(false, Ordering::Relaxed);
+    } else if headers.get("x-magpie-upload").is_some_and(|v| v == "zstd") {
+        enabled.store(true, Ordering::Relaxed);
     }
 }
 

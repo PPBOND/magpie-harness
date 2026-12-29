@@ -152,6 +152,10 @@ pub async fn prepare(
         if res.status() != 200 || attempt != 0 {
             return None;
         }
+        let batch = match res.headers().get("x-magpie-image-batch") {
+            Some(v) if v == "8" => 8,
+            _ => 1,
+        };
         let mut missing = Vec::new();
         while let Some(buf) = res.chunk().await.ok()? {
             if missing.len() + buf.len() > parts.blocks.len() {
@@ -164,36 +168,42 @@ pub async fn prepare(
         }
         let mut jobs = JoinSet::new();
         let mut unique = HashSet::new();
-        let cost: usize = parts
-            .blocks
-            .iter()
-            .zip(&missing)
-            .filter(|(_, x)| **x == 1)
-            .map(|(b, _)| b.len())
-            .sum();
-        if packet.previous.is_some() && cost >= packet.bytes.len() {
-            return None;
-        }
-        for ((b, sum), absent) in parts
+        let needed: Vec<_> = parts
             .blocks
             .iter()
             .zip(parts.list.chunks_exact(32))
             .zip(missing)
-        {
-            if absent == 0 || !unique.insert(sum) {
-                continue;
-            }
+            .filter_map(|((b, sum), absent)| {
+                (absent == 1 && unique.insert(sum)).then_some((b, sum))
+            })
+            .collect();
+        let cost: usize = needed.iter().map(|(b, _)| b.len()).sum();
+        if packet.previous.is_some() && cost >= packet.bytes.len() {
+            return None;
+        }
+        for group in needed.chunks(batch) {
             if jobs.len() >= 3 {
                 jobs.join_next().await?.ok()??;
             }
+            let (kind, body, hash) = if let [(b, sum)] = group {
+                ("put-v1", (*b).clone(), field((*sum).try_into().ok()?))
+            } else {
+                let mut buf = Vec::with_capacity(group.iter().map(|(b, _)| b.len() + 4).sum());
+                for (b, _) in group {
+                    buf.extend_from_slice(&(b.len() as u32).to_be_bytes());
+                    buf.extend_from_slice(b);
+                }
+                let hash = field(&Sha256::digest(&buf).into());
+                ("batch-v1", Bytes::from(buf), hash)
+            };
+            sent += body.len();
             let req = http
                 .post(&url)
                 .headers(headers.clone())
-                .header(HEADER, "put-v1")
-                .header("x-magpie-body-digest", field(sum.try_into().ok()?))
+                .header(HEADER, kind)
+                .header("x-magpie-body-digest", hash)
                 .timeout(Duration::from_secs(40))
-                .body(b.clone());
-            sent += b.len();
+                .body(body);
             jobs.spawn(async move {
                 for _ in 0..2 {
                     match req.try_clone()?.send().await {

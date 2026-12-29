@@ -274,7 +274,7 @@ fn command(
                 }
                 "_magpie/session/rollback" => {
                     db.rollback(id, &p["beforeTurnId"], &p["lastSeenUserMessageId"])?;
-                    app.cache.lock().unwrap().forget(&id.replace('-', ""));
+                    // Acknowledged dictionaries match bytes, not turn IDs. Rollback clears the disk hint.
                     Ok(json!({}))
                 }
                 "_magpie/session/unstage" => {

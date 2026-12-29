@@ -15,7 +15,7 @@ fn body(n: usize, mut seed: u64) -> Bytes {
     v.into()
 }
 fn save(cache: &Cache, b: Bytes) {
-    let p = Packed::pack(b.clone(), "s".into(), cache.clone(), true).unwrap();
+    let p = Packed::pack(b.clone(), "s".into(), Cache::default(), false).unwrap();
     let mut headers = http::HeaderMap::new();
     headers.insert("x-magpie-kept-body", field(&Sha256::digest(&b).into()));
     p.confirm(&headers, cache);
@@ -29,6 +29,8 @@ fn verify(p: &Packed, dict: &[u8], want: &[u8]) {
             .unwrap()
             .read_to_end(&mut out)
             .unwrap();
+    } else if p.encoding() == "zstd" {
+        out = zstd::bulk::decompress(&p.bytes, want.len()).unwrap();
     } else {
         flate2::read::GzDecoder::new(&p.bytes[..])
             .read_to_end(&mut out)
@@ -172,7 +174,7 @@ fn png_history() -> (Bytes, Bytes) {
 fn resume_four_png_results_and_signed_history() {
     let (old, raw) = png_history();
     let sum = Sha256::digest(&old).into();
-    let packet = Packed::resume(raw.clone(), "s".into(), old.len(), sum).unwrap();
+    let packet = Packed::resume(raw.clone(), "s".into(), old.len(), sum, false).unwrap();
     assert_eq!(packet.base, Some(sum));
     assert!(packet.bytes.len() < 4096);
     verify(&packet, &old, &raw);
@@ -214,7 +216,7 @@ fn resume_four_png_results_and_signed_history() {
     let p = Packed::pack(repeated.clone(), "s".into(), cache, false).unwrap();
     assert!(p.bytes.len() < 4096);
     verify(&p, &raw, &repeated);
-    let cold = Packed::resume(repeated.clone(), "s".into(), old.len(), sum).unwrap();
+    let cold = Packed::resume(repeated.clone(), "s".into(), old.len(), sum, false).unwrap();
     assert!(cold.bytes.len() < 4096);
     verify(&cold, &old, &repeated);
 }
@@ -229,14 +231,63 @@ fn resume_rejects_changed_history_and_bad_lengths() {
     for pos in [0, MIN - 1, MIN] {
         let mut changed = raw.clone();
         changed[pos] ^= 1;
-        let p = Packed::resume(changed.clone().into(), "s".into(), old.len(), sum).unwrap();
+        let p = Packed::resume(changed.clone().into(), "s".into(), old.len(), sum, false).unwrap();
         assert!(p.base.is_none());
         verify(&p, &[], &changed);
         assert_eq!(p.next.unwrap().sum[..], Sha256::digest(&changed)[..]);
     }
     for n in [0, 1, MIN - 1, old.len() - 1, raw.len(), usize::MAX] {
-        let p = Packed::resume(raw.clone().into(), "s".into(), n, sum).unwrap();
+        let p = Packed::resume(raw.clone().into(), "s".into(), n, sum, false).unwrap();
         assert!(p.base.is_none());
         verify(&p, &[], &raw);
     }
+}
+
+#[test]
+fn pool_keeps_five_large_sessions_under_512_mib() {
+    let mut pool = Pool::default();
+    let body = Bytes::from(vec![0; MAX]);
+    for i in 0..6 {
+        pool.keep(
+            Dict {
+                scope: i.to_string(),
+                body: body.clone(),
+                sum: [i; 32],
+                prefix: Sha256::new(),
+                at: Instant::now(),
+                anchors: OnceLock::new(),
+            },
+            None,
+        );
+    }
+    assert_eq!(pool.0.len(), 5);
+    assert!(pool.latest("0").is_none());
+    assert!(pool.latest("1").is_some());
+}
+
+#[test]
+fn large_history_uses_zstd_then_dcz() {
+    let pool = Cache::default();
+    let mut raw = vec![b'x'; 56 * MIB];
+    raw.extend_from_slice(b"]}");
+    let old = Bytes::from(raw);
+    let packet = Packed::pack(old.clone(), "s".into(), pool.clone(), true).unwrap();
+    assert_eq!(packet.encoding(), "zstd");
+    verify(&packet, &[], &old);
+    let mut headers = http::HeaderMap::new();
+    let sum = Sha256::digest(&old).into();
+    headers.insert("x-magpie-kept-body", field(&sum));
+    packet.confirm(&headers, &pool);
+    let mut raw = old[..old.len() - 2].to_vec();
+    raw.extend_from_slice(b",{}]}");
+    let raw = Bytes::from(raw);
+    for p in [
+        Packed::pack(raw.clone(), "s".into(), pool, true).unwrap(),
+        Packed::resume(raw.clone(), "s".into(), old.len(), sum, true).unwrap(),
+    ] {
+        assert_eq!(p.encoding(), "dcz");
+        assert!(p.bytes.len() < 8192);
+        verify(&p, &old, &raw);
+    }
+    assert!(!Packed::eligible(MAX + 1));
 }

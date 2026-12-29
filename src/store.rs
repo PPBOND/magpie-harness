@@ -412,9 +412,13 @@ impl Store {
             .db
             .query_row(
                 "SELECT bytes,sha FROM hints WHERE sid=?1 AND typeof(stamp)='integer'
-             AND unixepoch()-stamp BETWEEN 0 AND 86399 AND typeof(bytes)='integer'
-             AND bytes BETWEEN 16384 AND 50331648 AND typeof(sha)='blob' AND length(sha)=32",
-                [id],
+             AND unixepoch()-stamp BETWEEN 0 AND ?2 AND typeof(bytes)='integer'
+             AND bytes BETWEEN 16384 AND ?3 AND typeof(sha)='blob' AND length(sha)=32",
+                params![
+                    id,
+                    crate::delta::DICT_TTL.as_secs() as i64 - 1,
+                    crate::delta::MAX as i64
+                ],
                 |r| Ok((r.get::<_, u32>(0)? as usize, r.get(1)?)),
             )
             .optional()?)
