@@ -48,7 +48,7 @@ impl Store {
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;
  CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,cwd TEXT NOT NULL,model TEXT NOT NULL,effort TEXT NOT NULL,title TEXT,updated TEXT NOT NULL);
  CREATE INDEX IF NOT EXISTS history ON sessions(updated DESC,id);
- CREATE TABLE IF NOT EXISTS permissions(sid TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,mode TEXT NOT NULL CHECK(mode IN ('read-only','auto','full-access')));
+ CREATE TABLE IF NOT EXISTS permissions(sid TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,mode TEXT NOT NULL CHECK(mode IN ('read-only','auto','accept-edits','workspace-access','full-access')));
  CREATE TABLE IF NOT EXISTS usage(sid TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,used INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS context_report(sid TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,body TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS turns(n INTEGER PRIMARY KEY AUTOINCREMENT,sid TEXT REFERENCES sessions(id) ON DELETE CASCADE,question TEXT NOT NULL,answer TEXT,state TEXT NOT NULL,stamp TEXT NOT NULL);
@@ -72,14 +72,16 @@ impl Store {
  CREATE TABLE IF NOT EXISTS actions(id INTEGER PRIMARY KEY,turn INTEGER REFERENCES turns(n) ON DELETE CASCADE,name TEXT NOT NULL,state TEXT NOT NULL);
  CREATE INDEX IF NOT EXISTS by_turn ON actions(turn);")?;
         let schema = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if schema.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))? == 0 {
+        // Both 0.9.0 builds stored the same ID for different permissions. Require a
+        // fresh selection before allowing unattended tools on any ambiguous former grant.
+        if schema.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))? < 2 {
             schema.execute_batch(
                 "CREATE TABLE permissions_v2(sid TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
-                    mode TEXT NOT NULL CHECK(mode IN ('read-only','auto','accept-edits','full-access')));
-                 INSERT INTO permissions_v2 SELECT sid, mode FROM permissions;
+                    mode TEXT NOT NULL CHECK(mode IN ('read-only','auto','accept-edits','workspace-access','full-access')));
+                 INSERT INTO permissions_v2 SELECT sid, CASE mode WHEN 'full-access' THEN 'workspace-access' ELSE mode END FROM permissions;
                  DROP TABLE permissions;
                  ALTER TABLE permissions_v2 RENAME TO permissions;
-                 PRAGMA user_version=1;",
+                 PRAGMA user_version=2;",
             )?;
         }
         schema.commit()?;

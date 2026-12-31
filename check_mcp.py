@@ -194,10 +194,12 @@ def profiles(root,env):
     work=root/"other";work.mkdir();other=ThreadingHTTPServer(("127.0.0.1",0),Gateway);threading.Thread(target=other.serve_forever,daemon=True).start()
     env=dict(env,MAGPIE_BASE_URL=f"http://127.0.0.1:{other.server_port}",ARCO_MAGPIE_PROFILE="second")
     c=check.Harness(root,env);sid=c.call("session/new",dict(cwd=str(work),mcpServers=[]))["sessionId"]
-    assert (root/"history/profiles/second/history.sqlite3").exists()
+    # Use a neutral name so the browser History denylist cannot mask a profile isolation bug.
+    data = Path(env["ARCO_MAGPIE_HOME"])
+    assert (data/"profiles/second/history.sqlite3").exists()
     # No profile reaches the data of another, not even with full access.
     c.call("session/set_config_option",dict(sessionId=sid,configId="mode",value="full-access"))
-    c.prompt(sid,"use list_files "+json.dumps(dict(path=str(root/"history"))));result=requests[-1]["messages"][-1]["content"][0]
+    c.prompt(sid,"use list_files "+json.dumps(dict(path=str(data))));result=requests[-1]["messages"][-1]["content"][0]
     assert result["is_error"] and "private" in result["content"],result
     listed=c.call("session/list",{})["sessions"];c.close()
     bad=subprocess.run([str(check.exe),"acp"],env=dict(env,ARCO_MAGPIE_PROFILE="../x"),stdin=subprocess.DEVNULL,capture_output=True,timeout=10)
@@ -210,7 +212,7 @@ if __name__=="__main__":
         root=Path(d)
         env={k:v for k,v in os.environ.items() if not k.startswith(("ANTHROPIC_","MAGPIE_","ARCO_","CLAUDE_","CODEX_"))}
         gateway=ThreadingHTTPServer(("127.0.0.1",0),Gateway);threading.Thread(target=gateway.serve_forever,daemon=True).start()
-        env.update(ARCO_MAGPIE_HOME=d+"/history",HOME=d,USERPROFILE=d,APPDATA=d+"/roaming",LOCALAPPDATA=d+"/local",
+        env.update(ARCO_MAGPIE_HOME=d+"/session-store",HOME=d,USERPROFILE=d,APPDATA=d+"/roaming",LOCALAPPDATA=d+"/local",
             MAGPIE_BASE_URL=f"http://127.0.0.1:{gateway.server_port}",MAGPIE_API_KEY="fake-key",MAGPIE_MODELS="claude/claude-opus-5-6")
         run(root,env)
         profiles(root,env)

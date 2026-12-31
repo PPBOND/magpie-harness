@@ -5,6 +5,7 @@ mod images;
 mod mcp;
 mod models;
 mod openai;
+mod privacy;
 mod search;
 mod store;
 mod terminal;
@@ -72,7 +73,8 @@ impl Active {
     fn retire_approval(&mut self, session: &str, mode: Option<&str>) -> Result<()> {
         if let Some(approval) = self.approval.take() {
             let approved = mode == Some("full-access")
-                || (mode == Some("accept-edits") && approval.workspace_edit);
+                || (matches!(mode, Some("accept-edits" | "workspace-access"))
+                    && approval.workspace_edit);
             // Retire the card on the wire before acknowledging the mode change.
             update(
                 session,
@@ -166,6 +168,7 @@ fn options(app: &App, model: &str, effort: &str, mode: &str) -> V {
             {"value":"read-only","name":"Read Only","description":"Read workspace files. MCP tools must declare read-only access and get approval."},
             {"value":"auto","name":"Ask every time","description":"Read workspace files. Ask before edits, PowerShell, desktop capture or input, and MCP tools."},
             {"value":"accept-edits","name":"Accept edits","description":"Read and edit workspace files. Ask before PowerShell, desktop capture or input, and MCP tools."},
+            {"value":"workspace-access","name":"Workspace Access","description":"Edit primary project files only. Ask before each PowerShell, desktop or MCP action."},
             {"value":"full-access","name":"Full Access","description":"Allow PowerShell, desktop capture and input, and MCP tools without asking. File tools may access other directories."}
         ]}));
     json!({"configOptions":v})
@@ -346,7 +349,7 @@ fn command(
             };
             let val = v.as_str().context("Value must be text")?;
             match k {
-                "mode" if matches!(val, "read-only" | "auto" | "accept-edits" | "full-access") => db.db.execute(
+                "mode" if matches!(val, "read-only" | "auto" | "accept-edits" | "workspace-access" | "full-access") => db.db.execute(
                     "INSERT INTO permissions(sid,mode) VALUES(?1,?2) ON CONFLICT(sid) DO UPDATE SET mode=excluded.mode",
                     [id, val],
                 )?,

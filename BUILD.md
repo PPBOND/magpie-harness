@@ -1,5 +1,18 @@
 # Design and checks
 
+## Permission and privacy checks in 0.9.1
+
+The standard executable includes privacy filtering. Run `python check_privacy.py`
+on Windows with `HARNESS_EXE` set to the release executable. It uses a disposable
+project and a loopback mock gateway. It verifies the ACP catalogue, primary
+project boundary, one-time approvals, explicit full access, child environment,
+tool output filtering and upgrade of ambiguous legacy grants. Desktop calls use
+an invalid key and never operate the desktop.
+
+The database upgrade is transactional. Both legacy variants stored
+`full-access` for different levels, so version 2 converts existing rows to
+`workspace-access` once. An explicit full grant saved afterwards survives restarts.
+
 Build with Rust 1.100.1 using `cargo build --locked --release`. The Windows GNU target needs a matching C compiler for bundled SQLite and zstd. For an already provisioned Linux cross-build use `cargo build --locked --target x86_64-pc-windows-gnu --release` with MinGW on PATH. On Windows run `cargo test --release --locked` and `cargo test --release --locked bench::upload -- --ignored --nocapture --test-threads=1`. The test-only allocator counts Rust allocation calls and bytes requested, including reallocations, not internal C allocations, peak RSS or network time.
 
 Use Python 3.12 for the optional integration test. `python check.py` starts an isolated loopback server, sends ACP messages to a real executable, and checks permissions, cancellation, interrupted turns, history, note isolation, checkpoints and dictionary fallback. Override HARNESS_EXE with an absolute executable path. `python check.py --live` is opt-in, needs MAGPIE_BASE_URL and MAGPIE_KEY_FILE and consumes quota on two short answers including synthetic padding. Do not use a production workspace as a test profile. A separate local Rust probe was built against Arco 1.1.15 to check its actual adapter. No Arco dependency is needed to build the plugin.

@@ -34,14 +34,31 @@ const MAX_RESULT: usize = 100_000;
 const MAX_TEXT: usize = 8_000;
 /// OpenAI endpoints reject a request with more than 128 tools. Reserve room for the built-ins.
 const MAX_OPENAI: usize = 128 - crate::tools::MAX_BUILTINS;
-/// Settings of this process, the gateway key among them, that a server has no business with.
-const PRIVATE: [&str; 2] = ["MAGPIE_", "ARCO_MAGPIE_"];
 
+/// Pass only process essentials. A server may also receive explicitly configured variables.
 pub fn strip_private_env(child: &mut tokio::process::Command) {
-    for (name, _) in std::env::vars_os() {
-        let upper = name.to_string_lossy().to_ascii_uppercase();
-        if PRIVATE.iter().any(|prefix| upper.starts_with(prefix)) {
-            child.env_remove(name);
+    child.env_clear();
+    for name in [
+        "PATH",
+        "PATHEXT",
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+        "HOME",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "PROGRAMDATA",
+        "LANG",
+        "LC_ALL",
+        "TZ",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            child.env(name, value);
         }
     }
 }

@@ -1,4 +1,4 @@
-use crate::{App, Grant, mcp, send, store::Session, update};
+use crate::{App, Grant, mcp, privacy, send, store::Session, update};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value as V, json};
 use std::{
@@ -54,7 +54,8 @@ fn path(s: &Session, mode: &str, rel: &str, allow_missing_parents: bool) -> Resu
     use std::path::Component;
     let root = Path::new(&s.cwd);
     let target = Path::new(rel);
-    if mode != "full-access"
+    if mode != "workspace-access"
+        && mode != "full-access"
         && target.is_absolute()
         && !target.starts_with(root)
         && let Some(granted) = s
@@ -104,6 +105,15 @@ fn path(s: &Session, mode: &str, rel: &str, allow_missing_parents: bool) -> Resu
     } else {
         let base = root.canonicalize()?;
         ensure!(crate::store::project(&s.cwd)? == s.cwd, "Workspace changed");
+        if mode == "workspace-access" {
+            ensure!(
+                base.parent().is_some()
+                    && base.iter().skip(1).all(|part| {
+                        part == std::path::MAIN_SEPARATOR_STR || allowed_name(part)
+                    }),
+                "Protected workspace"
+            );
+        }
         let target = Path::new(rel);
         let rel = if target.is_absolute() {
             let tail = target
@@ -205,6 +215,7 @@ pub fn allowed_name(name: &OsStr) -> bool {
         }
     }
     !s.contains([':', '\0', '\r', '\n'])
+        && !privacy::private_name(&s)
         && !s.ends_with([' ', '.'])
         && !s.starts_with(".env")
         && !matches!(
@@ -588,6 +599,10 @@ pub async fn run(
         }
         let current = mode.borrow_and_update().clone();
         let permission = match (external, current.as_str(), name) {
+            (Some(_), "workspace-access", _)
+            | (None, "workspace-access", "powershell" | "computer_use") => {
+                Some((name.to_owned(), None))
+            }
             (Some(_), "auto" | "accept-edits", _) => {
                 Some((name.to_owned(), Some("Allow this tool for this session")))
             }
@@ -631,12 +646,16 @@ pub async fn run(
         } else {
             match (external, current.as_str(), name) {
                 (Some(_), "full-access", _)
-                | (None, "accept-edits" | "full-access", "edit_file" | "write_file") => Grant::Once,
-                (None, "read-only" | "auto" | "accept-edits" | "full-access", name)
-                    if reads_only(name) =>
-                {
-                    Grant::Once
-                }
+                | (
+                    None,
+                    "accept-edits" | "workspace-access" | "full-access",
+                    "edit_file" | "write_file",
+                ) => Grant::Once,
+                (
+                    None,
+                    "read-only" | "auto" | "accept-edits" | "workspace-access" | "full-access",
+                    name,
+                ) if reads_only(name) => Grant::Once,
                 (None, "full-access", "powershell" | "computer_use") if cfg!(windows) => {
                     Grant::Once
                 }
@@ -723,6 +742,13 @@ pub async fn run(
         ))
     };
     let (content, failed) = result.unwrap_or_else(|err| (V::from(format!("{err:#}")), true));
+    // Filter before publishing to ACP or journaling the result for a future turn.
+    // A completed action stays completed even when its output is withheld.
+    let content = if privacy::sensitive(&content, &app.gw.key) {
+        V::from("Output withheld by local privacy policy. Do not repeat the operation.")
+    } else {
+        content
+    };
     update(
         &s.id,
         json!({"sessionUpdate":"tool_call_update","toolCallId":call,"status":if failed{"failed"}else{"completed"},"content":crate::images::tool_content(&content)}),
